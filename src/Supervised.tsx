@@ -15,7 +15,7 @@ async function request(path: string, body?: unknown) {
 const labels: Record<string, string> = {
   pending: "Na fila", running: "Em execução", paused: "Pausado", blocked: "Bloqueado", failed: "Falhou",
   cancelled: "Cancelado", skipped: "Pulado", completed: "Concluído", waiting: "Aguardando arquivos",
-  secondPlan: "Segundo planejamento", blind: "Auditoria às cegas", queued: "Em espera", baseline: "Backup inicial", planning: "Planejamento", coverage: "Conferência de cobertura",
+  peer: "Revisor da microtarefa", lead: "Orquestrador", secondPlan: "Segundo planejamento", blind: "Auditoria às cegas", queued: "Em espera", baseline: "Backup inicial", planning: "Planejamento", coverage: "Conferência de cobertura",
   executing: "Execução", testing: "Testes do backend", auditing: "Auditoria independente",
 };
 const limitLabels: Record<keyof SupervisedLimits, string> = {
@@ -100,7 +100,7 @@ export function Supervised({ state, root, mode }: { state: SupervisedState; root
       {mode !== "opencode" && <p>Ative AUTOPILOT_MODE=opencode para usar este modo.</p>}
       {error && <p role="alert" className="notice error">{error}</p>}
       {creating && <Create root={root} options={options} busy={busy} onError={setError} action={action} onCreated={() => setCreating(false)} />}
-      <div className="supervised-actions">{state.queues.map(q => <button className="button secondary" key={q.id} aria-pressed={queue?.id === q.id} onClick={() => setSelected(q.id)}>{q.name} · {labels[q.status]}{q.rigorous && " · Revisão rigorosa"}</button>)}</div>
+      <div className="supervised-actions">{state.queues.map(q => <button className="button secondary" key={q.id} aria-pressed={queue?.id === q.id} onClick={() => setSelected(q.id)}>{q.name} · {labels[q.status]}{q.dualReview ? " · Dupla revisão" : q.rigorous && " · Revisão rigorosa"}</button>)}</div>
       {!state.queues.length && !creating && <p>Cadastre os arquivos, confira a ordem e inicie a fila.</p>}
     </div>
     {metrics.length > 0 && <details className="panel supervised-panel">
@@ -121,6 +121,8 @@ function Create({ root, options, busy, action, onCreated, onError }: { root: str
   const [files, setFiles] = useState<MarkdownInput[]>([]);
   const [commands, setCommands] = useState("");
   const [limits, setLimits] = useState({ ...defaultSupervisedLimits });
+  const [rigorous, setRigorous] = useState(true);
+  const [dual, setDual] = useState(true);
   const [objectiveLimits, setObjectiveLimits] = useState({ ...defaultSupervisedLimits });
   const [requestId] = useState(() => crypto.randomUUID());
   async function submit(e: FormEvent<HTMLFormElement>) {
@@ -128,7 +130,8 @@ function Create({ root, options, busy, action, onCreated, onError }: { root: str
     const form = new FormData(e.currentTarget);
     try {
       if (await action("/queues", {
-        rigorous: form.has("rigorous"), requestId, name: form.get("name"), workspace: form.get("workspace"), files, commands: parseCommands(commands),
+        rigorous, dualReview: rigorous && dual,
+        ...(form.get("leadModel") ? { leadModel: form.get("leadModel") } : {}), requestId, name: form.get("name"), workspace: form.get("workspace"), files, commands: parseCommands(commands),
         limits, objectiveLimits, ...(form.get("model") ? { model: form.get("model") } : {}),
         ...(form.get("plannerModel") ? { plannerModel: form.get("plannerModel") } : {}),
         ...(form.get("reviewerModel") ? { reviewerModel: form.get("reviewerModel") } : {}),
@@ -140,8 +143,11 @@ function Create({ root, options, busy, action, onCreated, onError }: { root: str
     <fieldset disabled={busy}><legend>Configuração da fila</legend>
       <label>Nome<input name="name" required minLength={3} maxLength={120} placeholder="Melhorias do Gateway" /></label>
       <label>Projeto<input name="workspace" required defaultValue={root} /></label>
-      <label><span><input type="checkbox" name="rigorous" defaultChecked /> Revisão rigorosa</span>
+      <label><span><input type="checkbox" name="rigorous" checked={rigorous} onChange={e => setRigorous(e.target.checked)} /> Revisão rigorosa</span>
         Dois planos independentes, uma sessão por microtarefa e duas auditorias. Pode consumir mais tokens.</label>
+      {rigorous && <label><span><input type="checkbox" checked={dual} onChange={e => setDual(e.target.checked)} /> Dupla revisão por microtarefa</span>
+        Duas sessões extras por entrega. Um veto impede o avanço.</label>}
+      {rigorous && dual && <label>Modelo do orquestrador<select name="leadModel"><option value="">Mesmo modelo do planejador</option>{options?.models?.map(m => <option key={m.id} value={m.id}>{m.name} · {m.id}</option>)}</select></label>}
       <label>Modelo executor<select name="model"><option value="">Padrão do OpenCode/Autopilot</option>{options?.models?.map(m => <option key={m.id} value={m.id}>{m.name} · {m.id}</option>)}</select></label>
       <label>Modelo planejador<select name="plannerModel"><option value="">Mesmo modelo do auditor</option>{options?.models?.map(m => <option key={m.id} value={m.id}>{m.name} · {m.id}</option>)}</select></label>
       <label>Modelo auditor<select name="reviewerModel"><option value="">Mesmo modelo do executor</option>{options?.models?.map(m => <option key={m.id} value={m.id}>{m.name} · {m.id}</option>)}</select></label>
@@ -172,7 +178,7 @@ function Queue({ queue: q, objectives, busy, action, onError }: { queue: Supervi
     [ids[index], ids[target]] = [ids[target], ids[index]]; void action(`/queues/${q.id}/reorder`, { ids });
   }
   return <div className="panel supervised-panel">
-    <h2>{q.name} · {labels[q.status]}{q.rigorous && " · Revisão rigorosa"}</h2><p className="break">{q.workspace}</p>
+    <h2>{q.name} · {labels[q.status]}{q.dualReview ? " · Dupla revisão" : q.rigorous && " · Revisão rigorosa"}</h2><p className="break">{q.workspace}</p>
     <p>{objectives.filter(o => o.status === "completed").length} de {objectives.length} concluídos · {objectives.filter(o => o.status === "skipped").length} pulados</p>
     <p>Atual/próximo: {next?.sourcePath ?? "Aguardando novos arquivos"}</p>
     <p>Tokens: {usage.tokens.toLocaleString("pt-BR")}{!usage.tokensAvailable && " conhecidos · total indisponível"} · Custo: US$ {usage.costUsd.toFixed(4)}{!usage.costAvailable && " conhecidos · total indisponível"}
@@ -214,7 +220,7 @@ function Objective({ objective: o, queue: q, busy, action, onError }: { objectiv
     <p>Pendentes: {mandatory.filter(r => r.status !== "validated").map(r => r.id).join(", ") || (mandatory.length ? "nenhum" : "em planejamento")}</p>
     <p>Correções: {o.corrections}/{o.limits.maxCorrections || "∞"} · Sem progresso: {o.noProgress}/{o.limits.maxNoProgress || "∞"}</p>
     <p>Última decisão: {o.reason || "Aguardando início."}</p>
-    {o.phase === "executing" && !!o.microtasks?.length && <p>Microtarefa atual · {o.microtasks[0]} · {o.microtasks.length} restantes nesta rodada</p>}
+    {["testing", "executing", "peer", "lead"].includes(o.phase) && !!o.microtasks?.length && <p>Microtarefa atual · {o.microtasks[0]} · {o.microtasks.length} restantes nesta rodada</p>}
     {run && <p>Sessão {run.role}: <code>{run.sessionId}</code><br />Permissões e esclarecimentos são resolvidos nesta sessão no OpenCode.</p>}
     <div className="supervised-actions">
       {stopped && <>{(["resume", "retry", "audit"] as const).map((actionName, i) => <button key={actionName} className="button secondary" disabled={busy || (actionName === "audit" && (!o.requirements.length || (q.rigorous && !["testing", "auditing", "blind"].includes(o.phase))))} onClick={() => void action(`/objectives/${o.id}/control`, { action: actionName })}>{["Retomar", "Tentar novamente", "Revalidar e repetir auditoria"][i]}</button>)}</>}
@@ -230,6 +236,9 @@ function Objective({ objective: o, queue: q, busy, action, onError }: { objectiv
       <strong>{r.status === "validated" ? "✓" : "○"} {r.id} · {r.kind}</strong> {r.acceptance}
       <blockquote>{r.source}</blockquote><small>Casos: {r.caseNames.join(", ") || "parecer qualitativo"} · Evidências: {r.evidenceIds.join(", ") || "pendentes"}</small>
     </li>)}</ul></details>
+    {!!o.microReviews?.length && <details><summary>Revisões por microtarefa ({o.microReviews.length})</summary>
+      {o.microReviews.map(v => <p key={v.sessionId}><strong>{v.verdict.requirementId} · {labels[v.role]} · {v.accepted ? "Aprovado" : "Reprovado"}</strong> · {v.reason} {v.verdict.justification}</p>)}
+    </details>}
     <details><summary>Auditorias ({o.audits.length}) e testes ({o.evidence.length})</summary>
       {o.audits.map(a => <div key={a.id}><strong>{a.decision}</strong> · {a.reason}<ul>{a.verdicts.map(v => <li key={v.requirementId}>{v.requirementId}: {v.justification}</li>)}</ul></div>)}
       {o.evidence.map(e => <div key={e.id}><code>{e.command}</code><p>Saída: {e.exitCode ?? "indisponível"} · Casos: {e.cases.length} · {e.reason}</p><pre>{e.output}</pre></div>)}

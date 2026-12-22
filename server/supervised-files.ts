@@ -102,6 +102,8 @@ export function objectiveReport(o: SupervisedObjective) {
     `Hash original: ${o.contentHash}`, `Decisão: ${o.reason}`,
     `Correções: ${o.corrections} | Sem progresso: ${o.noProgress}`,
     "## Requisitos", ...o.requirements.map(r => `- [${r.status === "validated" ? "x" : " "}] ${r.id} (${r.kind}) ${r.acceptance}\n  Origem: ${r.source}\n  Evidências: ${r.evidenceIds.join(", ") || "pendentes"}`),
+    ...(o.microReviews?.length ? ["## Dupla revisão", ...o.microReviews.map(v =>
+      `${v.verdict.requirementId} · ${v.role === "lead" ? "Orquestrador" : "Revisor"} · ${v.accepted ? "aprovado" : "reprovado"} · ${v.revision} — ${v.reason} — ${v.verdict.justification}`)] : []),
     "## Auditorias", ...o.audits.map(a => `${a.id}: ${a.decision} — ${a.reason}\n${a.verdicts.map(v => `${v.requirementId}: ${v.justification}`).join("\n")}`),
     "## Testes", ...o.evidence.map(e => `${e.id}: ${e.command}\nSaída ${e.exitCode ?? "indisponível"}; casos ${e.cases.length}; válida: ${e.valid}; revisão ${e.revision}\n${e.reason}`),
     "## Retomada", "No painel Supervisionado, confira o motivo, edite limites se necessário e use Retomar. O consumo e o checklist serão preservados.",

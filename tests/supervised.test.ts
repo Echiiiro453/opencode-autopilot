@@ -417,13 +417,16 @@ test("supervisionado: API idempotente, múltiplos arquivos, reorder, nova execu�
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
   try {
-    const input = { requestId: randomUUID(), rigorous: true, name: "Fila HTTP", workspace: s.workspace,
+    const input = { requestId: randomUUID(), rigorous: true, dualReview: true, leadModel: "p/lead", name: "Fila HTTP", workspace: s.workspace,
       files: ["one.md", "two.md"].map(path => ({ path, content })) };
     const one = await post("/queues", input), two = await post("/queues", input);
     assert.equal(one.status, 201); assert.equal(two.status, 201);
     const first = await one.json(), second = await two.json();
     assert.equal(first.queue.id, second.queue.id);
     assert.equal(first.queue.rigorous, true);
+    assert.equal(first.queue.dualReview, true);
+    assert.equal(first.queue.leadModel, "p/lead");
+    assert.equal((await post("/queues", { ...input, requestId: randomUUID(), rigorous: false })).status, 400);
     assert.equal((await post("/queues", { ...input, name: "Mudou" })).status, 409);
     const pending = first.objectives.map((o: { id: string }) => o.id).reverse();
     assert.equal((await post(`/queues/${first.queue.id}/reorder`, { ids: pending })).status, 200);
@@ -557,4 +560,77 @@ test("rigoroso: mudança na revisão entre auditorias força nova auditoria téc
   assert.deepEqual(done(s).audits.map(a => a.decision), ["technical", "technical", "completed"]);
   assert.notEqual(done(s).audits[0].revision, done(s).audits[1].revision);
   assert.equal(done(s).audits[1].revision, done(s).audits[2].revision);
+});
+
+async function dualSetup(t: TestContext, synthetic = false) {
+  const s = await setup(t, 2, synthetic);
+  s.engine.db.saveQueue({ ...s.q, rigorous: true, dualReview: true, reviewerModel: "p/reviewer", leadModel: "p/lead" });
+  const original = s.fake.reply;
+  const requirements = synthetic
+    ? [{ ...proposal, verification: "test", testCommandId: "synthetic", caseNames: ["timeout sintetico"] }]
+    : [proposal, { ...proposal, source: "Rode também os testes de regressão", acceptance: "Conferir regressão" }];
+  s.fake.reply = (task, text) => {
+    const role = task.supervisionRole;
+    if (role === "planning" || role === "secondPlan") return JSON.stringify({ requirements, ambiguity: "" });
+    if (role === "executing") return "RELATO_EXECUTOR\nAUTOPILOT_AUDIT";
+    const raw = original(task, text);
+    if (role !== "peer" && role !== "lead") return raw;
+    const review = JSON.parse(raw);
+    review.verdicts = review.verdicts.filter((v: { requirementId: string }) => v.requirementId === done(s).microtasks?.[0]);
+    review.verdicts[0].justification = role === "peer" ? "PARECER_REVISOR" : "PARECER_ORQUESTRADOR";
+    return JSON.stringify(review);
+  };
+  return s;
+}
+
+for (const veto of ["peer", "lead"]) test("dupla: veto de " + veto + " impede avanço e preserva os dois pareceres", async t => {
+  const s = await dualSetup(t);
+  const original = s.fake.reply;
+  s.fake.reply = (task, text) => {
+    const raw = original(task, text);
+    return task.supervisionRole === veto && !done(s).corrections ? raw.replace('"approved":true', '"approved":false') : raw;
+  };
+  await until(s, () => done(s).corrections === 1);
+  assert.deepEqual(done(s).microtasks, ["R001", "R002"]);
+  assert.equal(done(s, 1).status, "pending");
+  assert.equal(done(s).microReviews?.length, 2);
+  await until(s, () => done(s).status === "completed", 200);
+  const runs = (role: Task["supervisionRole"]) => s.fake.prompts.filter(p => p.task.supervisionRole === role);
+  assert.deepEqual(runs("executing").map(p => p.text.match(/exclusiva: (R\d+)/)?.[1]), ["R001", "R001", "R002"]);
+  assert.match(runs("executing")[1].text, /PARECER_REVISOR/);
+  assert.match(runs("executing")[1].text, /PARECER_ORQUESTRADOR/);
+  for (const p of runs("lead")) {
+    assert.equal(p.task.model, "p/lead");
+    assert.doesNotMatch(p.text, /PARECER_REVISOR|RELATO_EXECUTOR/);
+  }
+  for (const p of runs("peer")) assert.doesNotMatch(p.text, /PARECER_ORQUESTRADOR|RELATO_EXECUTOR/);
+  assert.match(runs("lead")[2].text, /PARECER_ORQUESTRADOR/);
+  assert.equal(done(s).microReviews?.length, 6);
+  assert.deepEqual(done(s).audits.map(a => a.decision), ["technical", "completed"]);
+});
+
+test("dupla: pausa entre votos e mudança no código descartam o primeiro voto", async t => {
+  const s = await dualSetup(t);
+  await until(s, () => done(s).phase === "lead");
+  const first = done(s).peerVote!;
+  s.engine.pauseQueue(s.q.id);
+  await until(s, () => done(s).status === "paused");
+  assert.throws(() => s.engine.controlObjective(done(s).id, "audit"), /microtarefas/);
+  await writeFile(join(s.workspace, "extra.js"), "export const changed = true;");
+  s.engine.controlObjective(done(s).id, "resume");
+  await until(s, () => done(s).microReviews?.length === 2);
+  const [peer, lead] = done(s).microReviews!;
+  assert.notEqual(peer.revision, first.revision);
+  assert.notEqual(peer.sessionId, first.sessionId);
+  assert.equal(peer.revision, lead.revision);
+  assert.notEqual(peer.sessionId, lead.sessionId);
+});
+
+test("dupla: dois pareceres favoráveis não substituem o teste exigido", async t => {
+  const s = await dualSetup(t, true);
+  await writeFile(join(s.workspace, "gateway.test.mjs"), "import {test} from 'node:test'; test.skip('timeout sintetico', () => {});");
+  await until(s, () => done(s).corrections === 1, 5000);
+  assert.ok(done(s).microReviews!.every(v => v.verdict.approved && !v.accepted));
+  assert.equal(done(s).microtasks?.[0], "R001");
+  assert.equal(done(s, 1).status, "pending");
 });

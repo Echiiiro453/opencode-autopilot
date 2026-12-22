@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import type { Adapter, SessionSnapshot } from "./adapter";
 import type { Store } from "./store";
 import type { Task } from "../shared/types";
-import type { SupervisedObjective, SupervisedQueue, SupervisedRun, SupervisedLimits, Evidence } from "../shared/supervised";
+import type { SupervisedObjective, SupervisedQueue, SupervisedRun, SupervisedLimits, Evidence, MicroReview } from "../shared/supervised";
 import { reportedUsage } from "../shared/supervised";
 import { SupervisedStore, digest, projectKey } from "./supervised-store";
 import { auditSources, backupProject, contained, objectiveReport, redact, revision, sourceChanged, writeViews } from "./supervised-files";
@@ -201,7 +201,7 @@ export class Supervisor {
             redact(item.report.slice(0, 2400)),
             "Notas da execução: " + redact(item.memory.slice(-1200)),
           ].join("\n")).join("\n---\n");
-          o = this.db.update(o!.id, { status: "running", phase: "baseline", startedAt: Date.now(), previousReport: history });
+          o = this.db.update(o!.id, { status: "running", phase: "baseline", startedAt: Date.now(), previousReport: history, leadNotes: currentQueue.dualReview ? previous.at(-1)?.leadNotes : undefined });
           q = { ...currentQueue, status: "running", startedAt: currentQueue.startedAt ?? Date.now() };
           this.db.saveQueue(q);
         });
@@ -227,7 +227,7 @@ export class Supervisor {
         await this.test(q, o);
         return true;
       }
-      if (!["planning", "secondPlan", "blind", "coverage", "executing", "auditing"].includes(o.phase)) return true;
+      if (!["planning", "secondPlan", "peer", "lead", "blind", "coverage", "executing", "auditing"].includes(o.phase)) return true;
       let run = o.runs.at(-1);
       if (!run || run.dispatch === "done" || run.role !== o.phase) {
         await this.prepare(q, o);
@@ -256,6 +256,7 @@ export class Supervisor {
       attempt: 1, maxAttempts: 0, maxCycles: 0, maxRuntimeMinutes: o.limits.maxRuntimeMinutes, idleTimeoutMinutes: 0,
       maxTokens: o.limits.maxTokens, maxCostUsd: o.limits.maxCostUsd, validationCommand: "",
       model: run.role === "executing" ? q.model
+        : run.role === "lead" ? q.leadModel || q.plannerModel || q.reviewerModel || q.model
         : (run.role === "planning" && q.plannerModel) || q.reviewerModel || q.model,
       agent: run.role === "executing" ? q.agent : undefined,
       createdAt: o.createdAt, updatedAt: o.updatedAt, startedAt: o.startedAt, lastActivityAt: null, activityKey: "",
@@ -271,7 +272,7 @@ export class Supervisor {
     if (!this.adapter.sendText) throw new Error("Adaptador sem envio explícito de mensagens supervisionadas.");
     const role = o.phase as SupervisedRun["role"];
     let sources: unknown;
-    if (role === "auditing" || role === "blind") {
+    if (role === "auditing" || role === "blind" || role === "peer" || role === "lead") {
       const current = revision(q.workspace);
       if (current.hash !== o.revision) {
         this.db.update(o.id, { phase: "testing", testCursor: 0, reason: "Código mudou; repetindo validação obrigatória.", evidence: o.evidence.map(e => ({ ...e, valid: false })) });
@@ -284,8 +285,10 @@ export class Supervisor {
         const raw = readFileSync(contained(this.artifactRoot, `${o.id}/original/files/${path}`));
         if (!raw.includes(0) && raw.length < 200_000) before[path] = redact(raw.toString("utf8"));
       }
-      sources = { revision: current.hash, ...captured, originalChangedFiles: before, evidence: o.evidence.filter(e => e.revision === current.hash),
-        ...(role === "blind" ? {} : { executorReport: o.memory }) };
+      sources = { revision: current.hash, ...captured, originalChangedFiles: before, evidence: role === "peer" || role === "lead"
+          ? o.evidence.slice(o.evidence.length - o.testCursor).filter(e => e.revision === current.hash)
+          : o.evidence.filter(e => e.revision === current.hash),
+        ...(role === "auditing" ? { executorReport: o.memory } : {}) };
     }
     const previous = role === "executing" && !q.rigorous && !o.replaceExecutor ? o.runs.filter(r => r.role === "executing").at(-1) : undefined;
     const run: SupervisedRun = {
@@ -408,7 +411,7 @@ export class Supervisor {
         this.noProgress(q, o, "Executora encerrou sem solicitar auditoria. Restaurando objetivo e pendências.");
         return;
       }
-      if (q.rigorous && o.microtasks?.length) {
+      if (q.rigorous && !q.dualReview && o.microtasks?.length) {
         const remaining = o.microtasks.slice(1);
         this.db.update(o.id, { microtasks: remaining, reason: `${o.microtasks[0]} entregue para revisão. Restam ${remaining.length} microtarefas.` });
         if (remaining.length) return;
@@ -442,6 +445,41 @@ export class Supervisor {
       const current = revision(q.workspace);
       if (current.hash !== o.revision) {
         this.db.update(o.id, { phase: "testing", testCursor: 0, evidence: o.evidence.map(e => ({ ...e, valid: false })), reason: "Código mudou durante auditoria; parecer descartado." });
+        return;
+      }
+      if (run.role === "peer" || run.role === "lead") {
+        const item = o.requirements.find(r => r.id === o.microtasks?.[0]);
+        if (!item || !q.dualReview || review.omissions.length) throw new Error("Parecer fora da microtarefa ativa.");
+        const { sources } = auditSources(q.workspace, current, o.baseline);
+        const { audit } = decideAudit({ ...o, requirements: [item] }, review, current, sources, run.sessionId);
+        if (revision(q.workspace).hash !== current.hash) {
+          this.db.update(o.id, { phase: "testing", peerVote: undefined, testCursor: 0, reason: "Revisão mudou; repetindo a dupla." });
+          return;
+        }
+        const vote: MicroReview = { role: run.role, revision: current.hash, sessionId: run.sessionId,
+          verdict: review.verdicts[0], accepted: audit.decision === "completed", reason: audit.reason };
+        if (run.role === "peer") {
+          this.db.update(o.id, { peerVote: vote, phase: "lead", reason: "Aguardando análise independente do orquestrador." });
+          return;
+        }
+        const peer = o.peerVote;
+        if (!peer || peer.revision !== current.hash || peer.sessionId === run.sessionId || peer.verdict.requirementId !== item.id) {
+          this.db.update(o.id, { phase: "testing", peerVote: undefined, testCursor: 0, reason: "Parecer independente ausente ou desatualizado." });
+          return;
+        }
+        const accepted = peer.accepted && vote.accepted;
+        const notes = [o.leadNotes, o.sourcePath + " · " + item.id + " · " + (vote.accepted ? "aprovado" : "rever") + " · " + redact(vote.verdict.justification)].filter(Boolean).join("\n").slice(-4000);
+        const remaining = accepted ? o.microtasks!.slice(1) : o.microtasks!;
+        const key = digest(item.id + current.hash);
+        const updated = this.db.update(o.id, {
+          microReviews: [...(o.microReviews ?? []), peer, vote], leadNotes: notes, peerVote: undefined,
+          microtasks: remaining, phase: remaining.length ? "executing" : "testing", testCursor: 0,
+          progressKey: accepted ? "" : key, noProgress: !accepted && key === o.progressKey ? o.noProgress + 1 : 0,
+          corrections: o.corrections + (accepted ? 0 : 1),
+          reason: accepted ? item.id + " aprovado pela dupla." : item.id + " devolvido para correção. Consulte os dois pareceres.",
+        });
+        const limit = this.budget(q, updated);
+        if (limit) this.pause(q, updated, limit);
         return;
       }
       if (run.role === "blind") {
@@ -481,7 +519,14 @@ export class Supervisor {
             updated.evidence.filter(e => e.valid).map(e => [e.commandId, e.cases.filter(c => c.status === "passed").map(c => c.name)])));
           const noProgress = key === updated.progressKey ? updated.noProgress + 1 : 0;
           const corrections = updated.corrections + 1;
-          const corrected = this.db.update(o.id, { progressKey: key, noProgress, corrections, phase: "executing", microtasks: pendingTasks(q, merged) });
+          const tasks = pendingTasks(q, merged);
+          // A failed command can require a repair even when all individual verdicts passed.
+          if (q.dualReview && tasks && !tasks.length) {
+            const target = merged.find(r => r.kind !== "option" && r.verification === "test")
+              ?? merged.find(r => r.kind !== "option");
+            if (target) tasks.push(target.id);
+          }
+          const corrected = this.db.update(o.id, { progressKey: key, noProgress, corrections, phase: "executing", microtasks: tasks });
           if ((corrected.limits.maxCorrections > 0 && corrections > corrected.limits.maxCorrections)
             || (corrected.limits.maxNoProgress > 0 && noProgress >= corrected.limits.maxNoProgress)) {
             this.pause(q, corrected, "Limite de correções/ausência de progresso atingido. Pendências e relatório preservados.");
@@ -504,8 +549,15 @@ export class Supervisor {
       return;
     }
     const current = revision(q.workspace);
-    if (o.testCursor === 0) o = this.db.update(o.id, { revision: current.hash, evidence: o.evidence.map(e => ({ ...e, valid: false })) });
-    if (o.testCursor >= q.commands.length) {
+    const micro = q.dualReview && o.microtasks?.[0];
+    const item = micro && o.requirements.find(r => r.id === micro);
+    const commands = item ? q.commands.filter(c => item.verification === "test" && c.id === item.testCommandId) : q.commands;
+    if (o.testCursor === 0) o = this.db.update(o.id, { peerVote: undefined, revision: current.hash, evidence: o.evidence.map(e => ({ ...e, valid: false })) });
+    if (o.testCursor >= commands.length) {
+      if (micro) {
+        this.db.update(o.id, { phase: "peer", reason: "Revisando " + micro + " antes de avançar." });
+        return;
+      }
       this.db.update(o.id, { phase: "auditing", reason: "Evidências registradas; iniciando auditoria em sessão limpa." });
       return;
     }
@@ -514,7 +566,7 @@ export class Supervisor {
       this.noProgress(q, this.db.objective(o.id), "Revisão instável durante testes.");
       return;
     }
-    const command = q.commands[o.testCursor];
+    const command = commands[o.testCursor];
     const evidence: Evidence = {
       id: randomUUID(), commandId: command.id, command: command.command, startedAt: Date.now(),
       revision: current.hash, exitCode: null, cases: [], output: "", valid: false, reason: "Teste em execução.",

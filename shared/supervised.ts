@@ -1,4 +1,4 @@
-export type ObjectivePhase = "queued" | "baseline" | "planning" | "secondPlan" | "blind" | "coverage" | "executing" | "testing" | "auditing" | "completed";
+export type ObjectivePhase = "queued" | "baseline" | "planning" | "secondPlan" | "peer" | "lead" | "blind" | "coverage" | "executing" | "testing" | "auditing" | "completed";
 export type ObjectiveStatus = "pending" | "running" | "paused" | "blocked" | "failed" | "cancelled" | "skipped" | "completed";
 export interface SupervisedLimits {
   maxRuntimeMinutes: number;
@@ -59,7 +59,7 @@ export interface Audit {
 }
 export interface SupervisedRun {
   id: string;
-  role: "planning" | "secondPlan" | "blind" | "coverage" | "executing" | "auditing";
+  role: "planning" | "secondPlan" | "peer" | "lead" | "blind" | "coverage" | "executing" | "auditing";
   sessionId: string;
   promptId: string;
   prompt: string;
@@ -78,6 +78,14 @@ export interface FileRevision { hash: string; size: number }
 export interface ProjectRevision {
   hash: string;
   files: Record<string, FileRevision>;
+}
+export interface MicroReview {
+  role: "peer" | "lead";
+  sessionId: string;
+  revision: string;
+  verdict: Verdict;
+  accepted: boolean;
+  reason: string;
 }
 export interface SupervisedObjective {
   id: string;
@@ -106,6 +114,9 @@ export interface SupervisedObjective {
   reason: string;
   memory: string;
   microtasks?: string[];
+  peerVote?: MicroReview;
+  microReviews?: MicroReview[];
+  leadNotes?: string;
   previousReport: string;
   report: string;
   limits: SupervisedLimits;
@@ -121,6 +132,8 @@ export interface SupervisedQueue {
   model?: string;
   agent?: string;
   rigorous?: boolean;
+  dualReview?: boolean;
+  leadModel?: string;
   plannerModel?: string;
   reviewerModel?: string;
   commands: TestCommand[];

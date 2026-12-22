@@ -239,3 +239,13 @@ Em **Supervisionado → Nova fila supervisionada**, confira a opção **Revisão
 5. Um veto devolve as pendências para correção e repete os testes e as auditorias. Mudanças de código entre pareceres invalidam a aprovação anterior. Só as duas aprovações na mesma revisão liberam o próximo arquivo automaticamente.
 
 As sessões podem usar o mesmo modelo. Interpretações equivalentes com redações diferentes podem gerar trabalho repetido. Ajuste os limites da fila e do objetivo antes de iniciar. Para exigir testes sintéticos, detalhe os cenários no Markdown e cadastre o comando e o formato de saída na fila. A revisão por IA ainda pode deixar passar omissões.
+
+### Dupla revisão por microtarefa
+
+Em **Supervisionado → Nova fila supervisionada**, mantenha **Revisão rigorosa** e **Dupla revisão por microtarefa** marcadas. Ambas vêm selecionadas nas novas filas do painel. Filas existentes preservam sua configuração. Para criar uma fila pela API, envie `rigorous: true`, `dualReview: true` e, se desejar, `leadModel` no formato `provedor/modelo`.
+
+A cada entrega, o backend executa o comando vinculado ao requisito de teste. O revisor técnico usa o modelo auditor. Em outra sessão, o orquestrador usa o modelo escolhido para ele ou, por padrão, o do planejador. Ambos recebem o requisito, o objetivo e os arquivos capturados pelo backend, sem acesso de escrita. O orquestrador recebe até 4.000 caracteres de suas próprias notas anteriores na fila. A justificativa do revisor e o relato da executora ficam fora do pedido ao orquestrador.
+
+Os dois pareceres precisam aprovar a mesma versão do código e apresentar referências verificáveis. Um teste obrigatório ignorado continua bloqueando o avanço. Um veto devolve os dois pareceres à executora e consome uma rodada de correção. Se o código mudar entre pareceres, o supervisor repete a validação. Confira **Revisões por microtarefa** nos detalhes do objetivo ou no relatório exportado.
+
+As aprovações intermediárias permitem avançar para o próximo requisito. A suíte completa e as duas auditorias globais continuam obrigatórias no fim da rodada. Cada entrega acrescenta duas sessões de leitura e pode repetir testes. Ajuste os limites de tokens, tempo e correções antes de iniciar filas extensas.

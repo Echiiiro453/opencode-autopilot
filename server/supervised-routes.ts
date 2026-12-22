@@ -29,7 +29,7 @@ const commands = z.array(z.object({
 }).strict()).max(20).refine(c => new Set(c.map(item => item.id)).size === c.length, "IDs dos comandos devem ser únicos.");
 const createSchema = z.object({
   requestId: z.string().uuid(), name: z.string().trim().min(3).max(120), workspace: z.string().min(1).max(4096),
-  files, rigorous: z.boolean().optional(), model, plannerModel: model, reviewerModel: model, agent: z.string().regex(/^[A-Za-z0-9._-]+$/).max(100).optional(),
+  files, rigorous: z.boolean().optional(), dualReview: z.boolean().optional(), leadModel: model, model, plannerModel: model, reviewerModel: model, agent: z.string().regex(/^[A-Za-z0-9._-]+$/).max(100).optional(),
   commands: commands.default([]),
   limits: limits.default(defaultSupervisedLimits), objectiveLimits: limits.default(defaultSupervisedLimits),
 }).strict();
@@ -42,11 +42,13 @@ export function supervisedRoutes(app: Express, engine: Supervisor) {
     const workspace = await resolveWorkspace(engine.root, input.workspace, engine.allowAny);
     await engine.adapter.validateSelection?.({ model: input.model, agent: input.agent }, workspace);
     await engine.adapter.validateSelection?.({ model: input.reviewerModel }, workspace);
+    if (input.dualReview && !input.rigorous) throw new HttpError(400, "A dupla revisão exige revisão rigorosa.");
+    if (input.leadModel) await engine.adapter.validateSelection?.({ model: input.leadModel }, workspace);
     if (input.plannerModel) await engine.adapter.validateSelection?.({ model: input.plannerModel }, workspace);
     const result = db.idempotent(input.requestId, input, () => {
       const queue: SupervisedQueue = {
         id: randomUUID(), name: input.name, workspace, status: "paused",
-        rigorous: input.rigorous, model: input.model, plannerModel: input.plannerModel, reviewerModel: input.reviewerModel, agent: input.agent, commands: input.commands,
+        rigorous: input.rigorous, dualReview: input.dualReview, leadModel: input.leadModel, model: input.model, plannerModel: input.plannerModel, reviewerModel: input.reviewerModel, agent: input.agent, commands: input.commands,
         limits: input.limits, objectiveLimits: input.objectiveLimits, createdAt: Date.now(), startedAt: null,
         reason: "Confira a ordem dos arquivos e inicie a fila.",
       };
@@ -110,7 +112,7 @@ export function supervisedRoutes(app: Express, engine: Supervisor) {
     res.setHeader("Content-Disposition", `attachment; filename="supervised-${o.id}.json"`);
     // Prompts may contain code bundles. Only public operational records are exported here.
     res.json({ objective: o.content, hash: o.contentHash, requirements: o.requirements, evidence: o.evidence,
-      audits: o.audits, checkpoint: o.checkpoint, memory: o.memory,
+      audits: o.audits, microReviews: o.microReviews, checkpoint: o.checkpoint, memory: o.memory,
       sessions: o.runs.map(({ sessionId, promptId, role, dispatch, tokens, costUsd }) => ({ sessionId, promptId, role, dispatch, tokens, costUsd })) });
   });
   app.get("/api/supervised/objectives/:id/changes", (req, res) => {

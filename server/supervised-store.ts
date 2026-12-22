@@ -31,7 +31,7 @@ export class SupervisedStore {
   publicState(): SupervisedState {
     const state = this.state();
     return { queues: state.queues, objectives: state.objectives.map(o => ({
-      ...o, content: "", memory: "", previousReport: "", report: "",
+      ...o, leadNotes: undefined, peerVote: undefined, content: "", memory: "", previousReport: "", report: "",
       baseline: o.baseline ? { hash: o.baseline.hash, files: {} } : undefined,
       evidence: o.evidence.map(e => ({ ...e, output: e.output.slice(-4000) })),
       runs: o.runs.map(r => ({ ...r, prompt: "", result: "", reminder: undefined })),

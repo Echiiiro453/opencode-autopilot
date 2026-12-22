@@ -1,0 +1,21 @@
+.supervised-stack { display: grid; gap: 20px; }
+.supervised-panel { padding: 24px; }
+.supervised-panel h2 { font-size: 20px; }
+.supervised-panel p { color: var(--muted, #8895a8); line-height: 1.6; }
+.supervised-form { display: grid; gap: 16px; margin: 20px 0; }
+.supervised-panel fieldset { border: 1px solid #374151; border-radius: 8px; padding: 18px; min-width: 0; }
+.supervised-panel label { display: grid; gap: 8px; margin: 12px 0; font-size: 13px; }
+.supervised-panel input, .supervised-panel textarea, .supervised-panel select { width: 100%; background: #101820; color: #e1e7ef; border: 1px solid #3a4859; border-radius: 6px; padding: 10px; }
+.supervised-panel small { color: #a5b0c0; }
+.supervised-limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }
+.supervised-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 16px 0; }
+.supervised-objectives, .supervised-file-list { list-style: none; padding: 0; }
+.supervised-objectives > li { border-top: 1px solid #374151; padding: 20px 0; }
+.supervised-file-list > li { border: 1px solid #374151; padding: 12px; margin: 12px 0; border-radius: 8px; }
+.supervised-panel .supervised-check { display: flex; align-items: center; }
+.supervised-check input { width: auto; }
+.supervised-panel summary { cursor: pointer; padding: 12px 0; }
+.supervised-panel pre { overflow: auto; max-height: 300px; white-space: pre-wrap; overflow-wrap: anywhere; background: #101820; padding: 12px; }
+.supervised-panel blockquote { border-left: 2px solid #64748b; padding-left: 12px; color: #a5b0c0; }
+.supervised-panel code { overflow-wrap: anywhere; }
+.supervised-panel button:disabled { opacity: .5; }

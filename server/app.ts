@@ -1,0 +1,398 @@
+import express from "express";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { z } from "zod";
+import type { ServerResponse } from "node:http";
+import type { Snapshot } from "../shared/types";
+import type { Store } from "./store";
+import type { Scheduler } from "./scheduler";
+import { resolveWorkspace } from "./workspace";
+import { ConfigurationError, HttpError } from "./errors";
+import { emptySessionDetail } from "./opencode-public";
+import { projectRoot } from "./config";
+import { parseSessionExport, SESSION_EXPORT_MAX_BYTES } from "../shared/session-export";
+import { supervisedRoutes } from "./supervised-routes";
+
+const optionalSelection = (value: unknown) =>
+  typeof value === "string" && !value.trim() ? undefined : value;
+
+const taskSchema = z.object({
+  title: z.string().trim().min(3).max(120),
+  dependsOnTaskId: z.string().uuid().optional(),
+  // Optional when instructionsMarkdown (.md) carries the instructions.
+  objective: z.string().trim().max(20_000).default(""),
+  instructionsMarkdown: z.string().max(100_000).default(""),
+  instructionsFileName: z.string().trim().max(255)
+    .regex(/^[^\\/]*$/, "Nome de arquivo inválido.").default(""),
+  // Raw `opencode export` JSON; parsed server-side, only the extracted
+  // transcript is stored (never the raw export).
+  sessionExportJson: z.string().max(SESSION_EXPORT_MAX_BYTES).default(""),
+  sessionExportFileName: z.string().trim().max(255)
+    .regex(/^[^\\/]*$/, "Nome de arquivo inválido.").default(""),
+  workspace: z.string().trim().min(1).max(4096),
+  priority: z.number().int().min(0).max(10).default(0),
+  maxAttempts: z.number().int().min(0).max(10).default(5),
+  maxCycles: z.number().int().min(0).max(1000).optional(),
+  autonomy: z.enum(["full", "supervised"]).default("full"),
+  maxRuntimeMinutes: z.number().min(0).max(1440).default(120),
+  idleTimeoutMinutes: z.number().min(0).max(60).default(10),
+  maxTokens: z.union([z.literal(0), z.number().int().min(100).max(10_000_000)]).default(100_000),
+  maxCostUsd: z.number().min(0).max(1000).default(2),
+  validationCommand: z.string().trim().max(2000).default(""),
+  model: z.preprocess(optionalSelection, z.string().trim().max(200)
+    .regex(/^[^/\s]+\/[^\s]+$/, "Use provider/model.").optional()),
+  agent: z.preprocess(optionalSelection, z.string().trim().max(100)
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "Agente inválido.").optional()),
+  subagents: z.array(z.string().trim().max(100)
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "Subagente inválido."))
+    .max(8).default([]),
+  maxParallelSubagents: z.number().int().min(1).max(8).default(3),
+}).strict().superRefine((input, ctx) => {
+  const markdown = input.instructionsMarkdown.trim();
+  const sessionJson = input.sessionExportJson.trim();
+  if (input.objective.length < 10 && markdown.length < 10 && !sessionJson) {
+    ctx.addIssue({ code: "custom", path: ["objective"],
+      message: "Informe o objetivo, anexe um .md com as instruções ou uma exportação de sessão do OpenCode." });
+  }
+  if (input.instructionsFileName && !markdown) {
+    ctx.addIssue({ code: "custom", path: ["instructionsMarkdown"],
+      message: "O arquivo .md está vazio." });
+  }
+  if (input.instructionsFileName && !/\.(md|markdown)$/i.test(input.instructionsFileName)) {
+    ctx.addIssue({ code: "custom", path: ["instructionsFileName"],
+      message: "Use um arquivo .md ou .markdown." });
+  }
+  if (input.sessionExportFileName && !sessionJson) {
+    ctx.addIssue({ code: "custom", path: ["sessionExportJson"],
+      message: "O arquivo de exportação de sessão está vazio." });
+  }
+}).transform((input, ctx) => {
+  // Parse large exports once; the filename is display metadata, not a format check.
+  let session: ReturnType<typeof parseSessionExport> | null = null;
+  if (input.sessionExportJson.trim()) {
+    try { session = parseSessionExport(input.sessionExportJson); } catch (error) {
+      ctx.addIssue({ code: "custom", path: ["sessionExportJson"],
+        message: error instanceof Error ? error.message : "Exportação de sessão inválida." });
+      return z.NEVER;
+    }
+  }
+  const markdown = input.instructionsMarkdown.trim();
+  const instructionsFileName = markdown
+    ? (input.instructionsFileName || "instrucoes.md") : "";
+  const heading = markdown.match(/^#\s+(.+)$/m)?.[1]?.trim();
+  const { sessionExportJson: _rawExport, ...rest } = input;
+  return {
+    ...rest,
+    instructionsMarkdown: markdown,
+    instructionsFileName,
+    sessionContext: session?.context ?? "",
+    sessionExportFileName: session
+      ? (input.sessionExportFileName || "sessao-opencode.json") : "",
+    sessionExportTitle: session?.title ?? "",
+    objective: input.objective.length >= 10 ? input.objective
+      : (heading && heading.length >= 10 ? heading.slice(0, 500)
+        : session ? `Continuar a sessão exportada do OpenCode: ${session.title}`.slice(0, 500)
+        : `Executar as instruções do arquivo ${instructionsFileName}.`),
+  };
+});
+
+const permissionReplySchema = z.object({
+  reply: z.enum(["once", "reject"]),
+}).strict();
+
+const limitsEditSchema = z.object({
+  maxAttempts: z.number().int().min(0).max(10),
+  maxCycles: z.number().int().min(0).max(1000),
+  maxRuntimeMinutes: z.number().min(0).max(1440),
+  idleTimeoutMinutes: z.number().min(0).max(60),
+  maxTokens: z.union([z.literal(0), z.number().int().min(100).max(10_000_000)]),
+  maxCostUsd: z.number().min(0).max(1000),
+}).partial().strict().refine(input => Object.keys(input).length > 0, "Informe pelo menos um limite.");
+
+const instructionSchema = z.object({
+  text: z.string().trim().min(10).max(100_000),
+  fileName: z.string().trim().max(255).regex(/^[^\\/\r\n]*$/, "Nome de arquivo inválido.").default(""),
+}).strict().refine(input => !input.fileName || /\.(md|markdown)$/i.test(input.fileName), "Use um arquivo .md ou .markdown.");
+
+type SseResponse = Pick<ServerResponse, "write" | "once" | "on" | "end" | "destroyed" | "writableEnded">;
+
+/**
+ * SSE fan-out with backpressure handling. write() returning false means
+ * the kernel buffer is full, not that the client died: keep the stream,
+ * coalesce to the latest snapshot while blocked, and flush on drain.
+ * Streams are dropped only on close/error.
+ */
+export class SseHub {
+  private streams = new Map<SseResponse, { blocked: boolean; pending?: string }>();
+
+  get size() { return this.streams.size; }
+
+  add(stream: SseResponse, initialPayload: string) {
+    this.streams.set(stream, { blocked: false });
+    stream.on("close", () => this.streams.delete(stream));
+    stream.on("error", () => this.streams.delete(stream));
+    this.send(stream, initialPayload);
+  }
+
+  broadcast(payload: string) {
+    for (const stream of [...this.streams.keys()]) this.send(stream, payload);
+  }
+
+  keepalive() {
+    for (const [stream, state] of this.streams) {
+      if (!state.blocked) this.send(stream, ": keepalive\n\n");
+    }
+  }
+
+  private send(stream: SseResponse, payload: string) {
+    const state = this.streams.get(stream);
+    if (!state) return;
+    if (stream.destroyed || stream.writableEnded) {
+      this.streams.delete(stream);
+      return;
+    }
+    if (state.blocked) {
+      state.pending = payload;
+      return;
+    }
+    let flushed: boolean;
+    try {
+      flushed = stream.write(payload);
+    } catch {
+      this.streams.delete(stream);
+      return;
+    }
+    if (!flushed) {
+      state.blocked = true;
+      stream.once("drain", () => {
+        state.blocked = false;
+        const pending = state.pending;
+        state.pending = undefined;
+        if (pending) this.send(stream, pending);
+      });
+    }
+  }
+}
+
+export function createApp(store: Store, scheduler: Scheduler) {
+  const app = express();
+  const streams = new SseHub();
+  const snapshot = (): Snapshot => ({
+    tasks: store.list(), events: store.events(), paused: store.paused,
+    supervised: scheduler.supervisor.db.publicState(),
+    mode: scheduler.mode, workspaceRoot: scheduler.workspaceRoot, allowAnyWorkspace: scheduler.allowAnyWorkspace, connection: scheduler.connection,
+  });
+  let broadcastPending = false;
+  store.onChange = () => {
+    if (broadcastPending) return;
+    broadcastPending = true;
+    queueMicrotask(() => {
+      broadcastPending = false;
+      if (!streams.size) return;
+      streams.broadcast(`data: ${JSON.stringify(snapshot())}\n\n`);
+    });
+  };
+  setInterval(() => streams.keepalive(), 15_000).unref();
+
+  app.disable("x-powered-by");
+  app.use((req, res, next) => {
+    // This MVP is deliberately a local application; reject DNS rebinding and cross-origin writes.
+    if (!["127.0.0.1", "localhost"].includes(req.hostname)) {
+      res.status(403).json({ error: "Acesso local necessário." }); return;
+    }
+    if (req.headers.origin) {
+      const allowed = new Set([`http://${req.headers.host}`, "http://127.0.0.1:5173", "http://localhost:5173"]);
+      if (!allowed.has(req.headers.origin)) {
+        res.status(403).json({ error: "Origem não autorizada." }); return;
+      }
+    }
+    if (!["GET", "HEAD"].includes(req.method) && !req.is("application/json")) {
+      res.status(415).json({ error: "Use application/json." }); return;
+    }
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Content-Security-Policy",
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+      + "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+      + "base-uri 'none'; form-action 'self'");
+    next();
+  });
+  // An embedded JSON string can double in size through escaping. Only task
+  // creation needs this allowance; the parser enforces 64 MiB on the export.
+  const taskJson = express.json({ limit: 2 * SESSION_EXPORT_MAX_BYTES + 1024 * 1024 });
+  const normalJson = express.json({ limit: "10mb" });
+  app.use((req, res, next) => {
+    const parser = req.method === "POST" && req.path === "/api/tasks" ? taskJson : normalJson;
+    parser(req, res, next);
+  });
+
+  app.get("/api/state", (_req, res) => res.json(snapshot()));
+  app.get("/api/events", (_req, res) => {
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders();
+    streams.add(res, `data: ${JSON.stringify(snapshot())}\n\n`);
+  });
+  app.post("/api/tasks", async (req, res) => {
+    const input = taskSchema.parse(req.body);
+    if (input.dependsOnTaskId) {
+      const previous = store.get(input.dependsOnTaskId);
+      if (previous.mode !== scheduler.mode || previous.status === "cancelled") {
+        throw new HttpError(400, "A etapa anterior deve pertencer ao modo atual e não estar cancelada.");
+      }
+    }
+    const workspace = await resolveWorkspace(scheduler.workspaceRoot, input.workspace, scheduler.allowAnyWorkspace);
+    if (scheduler.mode === "opencode" && scheduler.adapter.validateSelection) {
+      try {
+        await scheduler.adapter.validateSelection(input, scheduler.workspaceRoot);
+      } catch (error) {
+        if (error instanceof ConfigurationError) throw new HttpError(400, error.message);
+        throw error;
+      }
+    }
+    res.status(201).json(store.create({ ...input, workspace }, scheduler.mode));
+  });
+  app.get("/api/opencode/options", async (_req, res) => {
+    if (!scheduler.adapter.options) {
+      res.json({ models: [], agents: [], subagents: [], defaultModel: null });
+      return;
+    }
+    try {
+      res.json(await scheduler.adapter.options(scheduler.workspaceRoot));
+    } catch {
+      // Never echo upstream errors: they can carry credentials or settings.
+      res.status(502).json({ error: "Não foi possível consultar modelos e agentes no OpenCode." });
+    }
+  });
+  app.get("/api/tasks/:id/session", async (req, res) => {
+    const task = store.get(req.params.id);
+    if (!scheduler.adapter.sessionDetail) {
+      res.json(emptySessionDetail());
+      return;
+    }
+    try {
+      res.json(await scheduler.adapter.sessionDetail(task));
+    } catch {
+      res.status(502).json({ error: "Não foi possível consultar a sessão no OpenCode." });
+    }
+  });
+  app.post("/api/tasks/:id/permissions/:requestID", async (req, res) => {
+    const { reply } = permissionReplySchema.parse(req.body);
+    const task = store.get(req.params.id);
+    if (!scheduler.adapter.replyPermission) {
+      throw new HttpError(409, "Este modo não tem solicitações de permissão.");
+    }
+    let action: string;
+    try {
+      ({ action } = await scheduler.adapter.replyPermission(task, req.params.requestID, reply));
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      res.status(502).json({ error: "Não foi possível responder à solicitação no OpenCode." });
+      return;
+    }
+    // Audit the decision only: no resources, commands, or secrets.
+    const safeAction = /^[A-Za-z0-9._-]{1,64}$/.test(action) ? ` (${action})` : "";
+    store.event(task.id, reply === "once"
+      ? `Permissão aprovada uma vez pelo usuário${safeAction}.`
+      : `Permissão rejeitada pelo usuário${safeAction}.`, reply === "once" ? "info" : "warning");
+    res.json({ ok: true });
+  });
+  app.post("/api/tasks/:id/cancel", (req, res) => {
+    scheduler.stopTask(req.params.id);
+    res.json({ ok: true });
+  });
+  app.post("/api/tasks/:id/retry", (req, res) => {
+    scheduler.retry(req.params.id);
+    res.json({ ok: true });
+  });
+  app.post("/api/tasks/:id/resume-long", async (req, res) => {
+    z.object({}).strict().parse(req.body);
+    await scheduler.resumeLongRunning(req.params.id);
+    res.json({ ok: true });
+  });
+  app.post("/api/tasks/:id/resume", async (req, res) => {
+    z.object({}).strict().parse(req.body);
+    await scheduler.resumeTask(req.params.id);
+    res.json({ ok: true });
+  });
+  app.post("/api/tasks/:id/limits", (req, res) => {
+    scheduler.updateLimits(req.params.id, limitsEditSchema.parse(req.body));
+    res.json({ ok: true });
+  });
+  app.post("/api/tasks/:id/instructions", (req, res) => {
+    const input = instructionSchema.parse(req.body);
+    res.status(201).json(scheduler.addInstructions(req.params.id, input.text, input.fileName));
+  });
+  app.post("/api/tasks/:id/instructions/:instructionId/cancel", (req, res) => {
+    scheduler.cancelInstructions(req.params.id, req.params.instructionId);
+    res.json({ ok: true });
+  });
+  app.post("/api/control/:action", (req, res) => {
+    if (req.params.action === "pause") scheduler.pauseAll();
+    else if (req.params.action === "resume") scheduler.resumeQueue();
+    else { res.status(404).json({ error: "Ação não encontrada." }); return; }
+    res.json({ ok: true });
+  });
+  app.get("/api/tasks/:id/report", (req, res) => {
+    const task = store.get(req.params.id);
+    const report = [
+      `# ${task.title}`, `Modo: ${task.mode} | Estado: ${task.status}`,
+      `Projeto: ${task.workspace}`, `Sessão: ${task.sessionId ?? "não iniciada"}`,
+      ...(task.dependsOnTaskId ? [`Etapa anterior: ${task.dependsOnTaskId}`] : []),
+      `Orquestrador: modelo ${task.model ?? "padrão configurado do Autopilot/OpenCode"} | agente ${task.agent ?? "padrão"}`,
+      `Subagentes: ${task.subagents?.length ? task.subagents.join(", ") : "nenhum selecionado"} | Paralelismo máximo: ${task.maxParallelSubagents ?? 3}`,
+      `Tentativa: ${task.attempt}/${task.maxAttempts || "ilimitado"} | Autonomia: ${task.autonomy ?? "full"} | Ciclos autônomos: ${task.cycles ?? 0}/${(task.maxCycles ?? task.maxAttempts) || "ilimitado"}`,
+      `Limites da tarefa: ${task.maxRuntimeMinutes === 0 ? "tempo ilimitado" : `${task.maxRuntimeMinutes} min por janela de execução`}, ${task.maxTokens === 0 ? "sem teto de tokens" : `${task.maxTokens} tokens`} e ${task.maxCostUsd === 0 ? "custo ilimitado" : `US$ ${task.maxCostUsd}`} acumulados entre tentativas.`,
+      `Tokens reportados: ${(task.spentTokens ?? 0) + task.tokens} | Custo reportado: US$ ${((task.spentCostUsd ?? 0) + task.costUsd).toFixed(4)}`,
+      "## Objetivo", task.objective,
+      ...(task.initialResult ? ["## Resultado da etapa inicial", task.initialResult, task.initialValidationOutput || ""] : []),
+      ...(task.instructionsQueue ?? []).flatMap((item, index) => [
+        `## Instruções adicionais ${index + 1} (${item.status})${item.fileName ? ` — ${item.fileName}` : ""}`,
+        item.text, item.result || "", item.validationOutput || "",
+      ]),
+      ...(task.previousTaskContext ? ["## Resultado da etapa anterior", task.previousTaskContext] : []),
+      ...(task.instructionsMarkdown ? [`## Instruções (.md${task.instructionsFileName ? `: ${task.instructionsFileName}` : ""})`, task.instructionsMarkdown] : []),
+      ...(task.sessionContext ? [`## Sessão anterior exportada do OpenCode${task.sessionExportFileName ? ` (${task.sessionExportFileName})` : ""}`, task.sessionContext] : []),
+      "## Resultado", task.result || "Sem resultado.",
+      "## Validação", task.validationCommand ? `Comando configurado: ${task.validationCommand}` : "Nenhum comando configurado.",
+      task.validationOutput || "Não executada.", "## Observação", task.reason || "Nenhuma.",
+    ].join("\n\n");
+    res.setHeader("Content-Disposition", `attachment; filename="autopilot-${task.id}.md"`);
+    res.type("text/markdown").send(report);
+  });
+  supervisedRoutes(app, scheduler.supervisor);
+  app.use("/api", (_req, res) => res.status(404).json({ error: "Rota não encontrada." }));
+  const distDir = join(projectRoot, "dist");
+  const indexFile = join(distDir, "index.html");
+  app.use(express.static(distDir));
+  app.get("/{*path}", (_req, res) => {
+    if (!existsSync(indexFile)) {
+      res.status(503).type("text/plain").send("Painel não compilado. Execute npm run build na pasta do Autopilot.");
+      return;
+    }
+    res.sendFile(indexFile);
+  });
+  app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (res.headersSent) { res.end(); return; }
+    if (error instanceof z.ZodError) {
+      res.status(400).json({ error: error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ") });
+      return;
+    }
+    if (error instanceof HttpError) {
+      res.status(error.status).json({ error: error.message });
+      return;
+    }
+    if (typeof error === "object" && error !== null && "type" in error) {
+      if (error.type === "entity.parse.failed") {
+        res.status(400).json({ error: "JSON inválido." }); return;
+      }
+      if (error.type === "entity.too.large") {
+        res.status(413).json({ error: "Corpo da requisição muito grande." }); return;
+      }
+    }
+    res.status(500).json({ error: "Erro interno do Autopilot." });
+  });
+  return app;
+}

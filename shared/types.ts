@@ -1,0 +1,171 @@
+export type TaskStatus = "pending" | "running" | "validating" | "completed" | "paused" | "failed" | "cancelled";
+export type Mode = "demo" | "opencode";
+/** full = o Autopilot decide e se recupera sozinho; supervised = espera o usuário. */
+export type Autonomy = "full" | "supervised";
+
+export interface TaskInstruction {
+  id: string;
+  text: string;
+  fileName: string;
+  status: "pending" | "running" | "completed" | "cancelled";
+  createdAt: number;
+  startedAt?: number;
+  completedAt?: number;
+  result?: string;
+  validationOutput?: string;
+}
+
+export interface Task {
+  /** Internal transport projection used by the supervised engine, not a classic task setting. */
+  supervisionRole?: "planning" | "coverage" | "executing" | "auditing";
+  id: string;
+  title: string;
+  objective: string;
+  /** Optional Markdown instructions loaded from a .md file in the panel. */
+  instructionsMarkdown?: string;
+  /** Original .md file name, for display/audit only. */
+  instructionsFileName?: string;
+  /** Extracted transcript from an attached OpenCode session export (.json). */
+  sessionContext?: string;
+  /** Original session export file name, for display/audit only. */
+  sessionExportFileName?: string;
+  /** Title of the exported session, when the export carries one. */
+  sessionExportTitle?: string;
+  /** Run only after this predecessor completes successfully. */
+  dependsOnTaskId?: string;
+  /** Public predecessor result captured when this stage starts. */
+  previousTaskContext?: string;
+  /** Additional instruction batches executed in this task's existing session. */
+  instructionsQueue?: TaskInstruction[];
+  initialResult?: string;
+  initialValidationOutput?: string;
+  instructionsReady?: boolean;
+  instructionDispatch?: "prepared" | "sent";
+  instructionAwaitingActivity?: boolean;
+  workspace: string;
+  mode: Mode;
+  priority: number;
+  status: TaskStatus;
+  sessionId: string | null;
+  promptId: string | null;
+  dispatch: "prepared" | "sending" | "sent";
+  attempt: number;
+  /** Execution ceilings below use 0 = unlimited. */
+  maxAttempts: number;
+  /** Continuation/repair cycles, independent of new-session retry attempts. */
+  maxCycles?: number;
+  maxRuntimeMinutes: number;
+  idleTimeoutMinutes: number;
+  /** 0 disables the token ceiling; time and cost limits still apply. */
+  maxTokens: number;
+  maxCostUsd: number;
+  validationCommand: string;
+  /** Orchestrator model ("provider/model"); falls back to OPENCODE_MODEL. */
+  model?: string;
+  /** Orchestrator agent id (primary/all). */
+  agent?: string;
+  /** Subagent ids the orchestrator may delegate to. Empty = no forced delegation. */
+  subagents?: string[];
+  /** Cap on simultaneous subagents the orchestrator should run. */
+  maxParallelSubagents?: number;
+  createdAt: number;
+  updatedAt: number;
+  startedAt: number | null;
+  lastActivityAt: number | null;
+  activityKey: string;
+  tokens: number;
+  costUsd: number;
+  result: string;
+  validationOutput: string;
+  reason: string;
+  stopRequested: "paused" | "cancelled" | null;
+  /** Default "full" para registros antigos e tarefas novas. */
+  autonomy?: Autonomy;
+  /** Ciclos autônomos de continuação/reparo/nudge já usados nesta tarefa. */
+  cycles?: number;
+  /** Backoff da próxima tentativa automática (epoch ms), quando houver. */
+  nextAttemptAt?: number | null;
+  /** Contexto da tentativa anterior entregue à próxima sessão automática. */
+  retryContext?: string;
+  /** Pausa recuperável automaticamente (entrega/conexão), não decisão do usuário. */
+  recoverable?: boolean;
+  /** Consumo acumulado das tentativas anteriores (orçamento total da tarefa). */
+  spentTokens?: number;
+  spentCostUsd?: number;
+}
+
+export interface AuditEvent {
+  id: number;
+  taskId: string | null;
+  at: number;
+  level: "info" | "warning" | "error";
+  message: string;
+}
+
+export type TaskLimits = Pick<Task, "maxAttempts" | "maxCycles" | "maxRuntimeMinutes" | "idleTimeoutMinutes" | "maxTokens" | "maxCostUsd">;
+
+export interface Snapshot {
+  supervised?: import("./supervised").SupervisedState;
+  tasks: Task[];
+  events: AuditEvent[];
+  paused: boolean;
+  mode: Mode;
+  workspaceRoot: string;
+  /** true quando AUTOPILOT_ANY_WORKSPACE libera qualquer pasta do PC. */
+  allowAnyWorkspace: boolean;
+  connection: { ok: boolean; message: string };
+}
+
+/** Strict public projection of a chat model. Never carries settings/headers. */
+export interface ModelOption {
+  id: string;
+  name: string;
+  provider: string;
+}
+
+export interface AgentOption {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface OpenCodeOptions {
+  models: ModelOption[];
+  /** Primary/all agents: candidates for orchestrator. */
+  agents: AgentOption[];
+  /** Subagent/all agents: candidates for delegation. */
+  subagents: AgentOption[];
+  defaultModel: string | null;
+}
+
+export interface SessionMessageView {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  createdAt: number;
+}
+
+export interface PermissionView {
+  id: string;
+  action: string;
+  resources: string[];
+}
+
+export interface DiffView {
+  file: string;
+  patch: string;
+  additions: number;
+  deletions: number;
+  status: "added" | "deleted" | "modified";
+}
+
+export interface TaskSessionDetail {
+  messages: SessionMessageView[];
+  permissions: PermissionView[];
+  diffs: DiffView[];
+  awaitingForms: boolean;
+  /** Older messages exist beyond the ones shown. */
+  messagesTruncated?: boolean;
+  /** More files changed than the ones shown, or a patch was capped. */
+  diffsTruncated?: boolean;
+}

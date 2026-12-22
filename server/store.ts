@@ -1,0 +1,236 @@
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import type { AuditEvent, Mode, Task } from "../shared/types";
+import { HttpError } from "./errors";
+
+export type NewTask = Pick<Task, "title" | "objective" | "instructionsMarkdown" | "instructionsFileName" | "sessionContext" | "sessionExportFileName" | "sessionExportTitle" | "dependsOnTaskId" | "workspace" | "priority" | "maxAttempts" | "maxCycles" | "maxRuntimeMinutes" | "idleTimeoutMinutes" | "maxTokens" | "maxCostUsd" | "validationCommand" | "model" | "agent" | "subagents" | "maxParallelSubagents" | "autonomy">;
+
+const finite = z.number().refine(Number.isFinite, "número inválido");
+const nullableFinite = finite.nullable().default(null);
+
+/**
+ * Stored tasks are validated on read. Fields added after the first version
+ * carry defaults, so an old record migrates in memory instead of crashing
+ * the whole snapshot; a truly corrupt record is isolated by list().
+ */
+const taskRecordSchema = z.object({
+  id: z.string().min(1),
+  title: z.string(),
+  objective: z.string(),
+  instructionsMarkdown: z.string().default(""),
+  instructionsFileName: z.string().default(""),
+  sessionContext: z.string().default(""),
+  sessionExportFileName: z.string().default(""),
+  sessionExportTitle: z.string().default(""),
+  dependsOnTaskId: z.string().optional(),
+  previousTaskContext: z.string().default(""),
+  instructionsQueue: z.array(z.object({
+    id: z.string(), text: z.string(), fileName: z.string(),
+    status: z.enum(["pending", "running", "completed", "cancelled"]),
+    createdAt: finite, startedAt: finite.optional(), completedAt: finite.optional(),
+    result: z.string().optional(), validationOutput: z.string().optional(),
+  })).default([]),
+  initialResult: z.string().default(""),
+  initialValidationOutput: z.string().default(""),
+  instructionsReady: z.boolean().default(false),
+  instructionDispatch: z.enum(["prepared", "sent"]).optional(),
+  instructionAwaitingActivity: z.boolean().default(false),
+  workspace: z.string(),
+  mode: z.enum(["demo", "opencode"]),
+  priority: finite,
+  status: z.enum(["pending", "running", "validating", "completed", "paused", "failed", "cancelled"]),
+  sessionId: z.string().nullable().default(null),
+  promptId: z.string().nullable().default(null),
+  dispatch: z.enum(["prepared", "sending", "sent"]).default("prepared"),
+  attempt: finite.default(0),
+  maxAttempts: finite,
+  maxCycles: finite.optional(),
+  maxRuntimeMinutes: finite,
+  idleTimeoutMinutes: finite,
+  maxTokens: finite,
+  maxCostUsd: finite,
+  validationCommand: z.string().default(""),
+  model: z.string().optional(),
+  agent: z.string().optional(),
+  subagents: z.array(z.string()).default([]),
+  maxParallelSubagents: finite.default(3),
+  createdAt: finite,
+  updatedAt: finite,
+  startedAt: nullableFinite,
+  lastActivityAt: nullableFinite,
+  activityKey: z.string().default(""),
+  tokens: finite.default(0),
+  costUsd: finite.default(0),
+  result: z.string().default(""),
+  validationOutput: z.string().default(""),
+  reason: z.string().default(""),
+  stopRequested: z.enum(["paused", "cancelled"]).nullable().default(null),
+  autonomy: z.enum(["full", "supervised"]).default("full"),
+  cycles: finite.default(0),
+  nextAttemptAt: nullableFinite,
+  retryContext: z.string().default(""),
+  recoverable: z.boolean().default(false),
+  spentTokens: finite.default(0),
+  spentCostUsd: finite.default(0),
+});
+
+const MAX_STORED_EVENTS = 1_000;
+
+export class Store {
+  readonly db: DatabaseSync;
+  onChange = () => {};
+  private transactionDepth = 0;
+  private changePending = false;
+  private closed = false;
+  private warnedInvalid = new Set<string>();
+
+  constructor(file: string) {
+    if (file !== ":memory:") mkdirSync(dirname(file), { recursive: true });
+    this.db = new DatabaseSync(file);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, at INTEGER NOT NULL,
+        level TEXT NOT NULL, message TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS attempts (
+        task_id TEXT, attempt INTEGER, data TEXT, PRIMARY KEY(task_id, attempt)
+      );
+    `);
+  }
+
+  notify() {
+    if (this.transactionDepth > 0) this.changePending = true;
+    else this.onChange();
+  }
+
+  /**
+   * Run synchronous writes atomically. Change notifications are deferred
+   * until after COMMIT, so SSE clients never see uncommitted state and a
+   * multi-write operation broadcasts once instead of once per write.
+   */
+  transaction<T>(work: () => T): T {
+    if (this.transactionDepth > 0) return work();
+    this.db.exec("BEGIN IMMEDIATE");
+    this.transactionDepth = 1;
+    try {
+      const result = work();
+      this.db.exec("COMMIT");
+      this.transactionDepth = 0;
+      if (this.changePending) {
+        this.changePending = false;
+        this.onChange();
+      }
+      return result;
+    } catch (error) {
+      this.transactionDepth = 0;
+      this.changePending = false;
+      try { this.db.exec("ROLLBACK"); } catch { /* original error wins */ }
+      throw error;
+    }
+  }
+
+  private parseTask(id: string, data: string): Task {
+    try {
+      return taskRecordSchema.parse(JSON.parse(data)) as Task;
+    } catch {
+      throw new HttpError(500, `O registro da tarefa ${id} está corrompido ou é de uma versão incompatível.`);
+    }
+  }
+
+  list(): Task[] {
+    const rows = this.db.prepare("SELECT id, data FROM tasks").all() as { id: string; data: string }[];
+    const tasks: Task[] = [];
+    for (const row of rows) {
+      try {
+        tasks.push(this.parseTask(row.id, row.data));
+      } catch {
+        // Isolate the bad record: one corrupt task must not take down the
+        // snapshot, the scheduler and the whole panel with it.
+        if (!this.warnedInvalid.has(row.id)) {
+          this.warnedInvalid.add(row.id);
+          console.error(`Autopilot: tarefa ${row.id} ignorada por registro inválido no banco.`);
+        }
+      }
+    }
+    return tasks.sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  get(id: string): Task {
+    const row = this.db.prepare("SELECT data FROM tasks WHERE id = ?").get(id) as { data: string } | undefined;
+    if (!row) throw new HttpError(404, "Tarefa não encontrada.");
+    return this.parseTask(id, row.data);
+  }
+
+  create(input: NewTask, mode: Mode): Task {
+    const now = Date.now();
+    const task: Task = {
+      ...input, id: randomUUID(), mode, status: "pending", sessionId: null, promptId: null,
+      dispatch: "prepared", attempt: 0, createdAt: now, updatedAt: now, startedAt: null,
+      lastActivityAt: null, activityKey: "", tokens: 0, costUsd: 0, result: "",
+      validationOutput: "", reason: input.dependsOnTaskId ? "Aguardando conclusão da etapa anterior." : "", stopRequested: null,
+      autonomy: input.autonomy ?? "full", cycles: 0, nextAttemptAt: null,
+      subagents: [...new Set(input.subagents ?? [])],
+      instructionsMarkdown: input.instructionsMarkdown ?? "",
+      instructionsFileName: input.instructionsFileName ?? "",
+      sessionContext: input.sessionContext ?? "",
+      sessionExportFileName: input.sessionExportFileName ?? "",
+      sessionExportTitle: input.sessionExportTitle ?? "",
+      maxParallelSubagents: input.maxParallelSubagents ?? 3,
+      retryContext: "", recoverable: false, spentTokens: 0, spentCostUsd: 0,
+    };
+    return this.transaction(() => {
+      this.db.prepare("INSERT INTO tasks VALUES (?, ?)").run(task.id, JSON.stringify(task));
+      this.event(task.id, "Tarefa adicionada à fila.");
+      return task;
+    });
+  }
+
+  update(id: string, patch: Partial<Task>): Task {
+    const current = this.get(id);
+    const changes = Object.entries(patch).filter(([key, value]) =>
+      key !== "id" && !Object.is(current[key as keyof Task], value));
+    if (!changes.length) return current;
+    const task = { ...current, ...Object.fromEntries(changes), id, updatedAt: Date.now() };
+    this.db.prepare("UPDATE tasks SET data = ? WHERE id = ?").run(JSON.stringify(task), id);
+    this.notify();
+    return task;
+  }
+
+  event(taskId: string | null, message: string, level: AuditEvent["level"] = "info") {
+    this.db.prepare("INSERT INTO events (task_id, at, level, message) VALUES (?, ?, ?, ?)")
+      .run(taskId, Date.now(), level, message);
+    // The panel reads the latest 150; keep a bounded audit trail instead of
+    // growing the database forever.
+    this.db.prepare(
+      "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ?)",
+    ).run(MAX_STORED_EVENTS);
+    this.notify();
+  }
+
+  events(): AuditEvent[] {
+    return this.db.prepare("SELECT id, task_id AS taskId, at, level, message FROM events ORDER BY id DESC LIMIT 150").all() as unknown as AuditEvent[];
+  }
+
+  get paused(): boolean {
+    return (this.db.prepare("SELECT value FROM settings WHERE key = 'paused'").get() as { value: string } | undefined)?.value === "true";
+  }
+
+  set paused(value: boolean) {
+    if (this.paused === value) return;
+    this.db.prepare("INSERT OR REPLACE INTO settings VALUES ('paused', ?)").run(String(value));
+    this.notify();
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
+}

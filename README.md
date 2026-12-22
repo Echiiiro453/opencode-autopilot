@@ -1,0 +1,213 @@
+# OpenCode Autopilot
+
+Central local para executar objetivos em sessões do OpenCode, com fila persistente, limites, checkpoints e painel web. Por padrão cada tarefa roda em **autonomia total**: o agente decide sem aguardar o usuário, permissões e formulários são resolvidos automaticamente, validação reprovada vira reparo na mesma sessão e falhas recuperáveis tentam de novo com backoff — tudo dentro dos limites de tentativas, tempo, tokens e custo da tarefa. O modo **supervisionado** continua disponível por tarefa.
+
+**Uso local real:** uma sessão por vez, usando os modelos e as credenciais já configurados no OpenCode. O simulador continua disponível para testes.
+
+## Usar neste computador
+
+A instalação local está configurada em `.env`:
+
+- **Modo:** OpenCode real.
+- **Raiz dos projetos:** `E:\projetinho`.
+- **Modelo padrão:** `zcode-proxy/glm-5.4`.
+- **Banco real:** `data/autopilot-real.sqlite`, separado das demonstrações.
+
+1. Mantenha o OpenCode aberto e o computador ligado.
+2. Dê dois cliques em **`Iniciar Autopilot.cmd`**.
+3. O painel abre em **http://127.0.0.1:4310**.
+4. Clique em **Nova tarefa**, informe objetivo e projeto — ou anexe um arquivo **.md** com as instruções (com ele, o objetivo vira opcional e o conteúdo pode ser editado antes de enviar) —, escolha o modelo/agente do orquestrador (ou mantenha o padrão) e, se quiser delegação, marque os subagentes e o paralelismo máximo.
+5. Mantenha **Autonomia total** (padrão) para o agente concluir sozinho, ou escolha **Supervisionada** para decidir cada permissão. Configure os limites; o comando de validação é opcional — vazio, o Autopilot descobre o teste do projeto (`npm test`, `cargo test`, `pytest` etc.).
+6. Abra a tarefa para acompanhar resultado, conversa, alterações, ciclos autônomos e autorizações registradas.
+7. Use **Pausar tudo** para interromper a execução. Para fechar o servidor, use **Ctrl+C** na janela do iniciador.
+
+O iniciador instala dependências se necessário, compila o painel e reaproveita uma instância já ativa da mesma configuração. Mantenha a janela aberta durante a execução.
+
+Para verificar o ambiente, abra **`Diagnosticar Autopilot.cmd`** ou execute `npm run doctor`. Esse diagnóstico não chama modelos e não exibe credenciais.
+
+## Começar
+
+Requisito: **Node.js 22.13+** com `node:sqlite` disponível. Desenvolvimento verificado em Windows, Node 26.
+
+```powershell
+npm install
+npm run dev
+```
+
+Abra **http://127.0.0.1:5173**. O desenvolvimento usa o modo definido em `.env`. Em uma instalação sem `.env`, o padrão é `demo`: as tarefas terminam em aproximadamente 12 segundos, sem editar arquivos, executar comandos ou chamar modelos.
+
+1. Clique em **Nova tarefa**.
+2. Informe objetivo, pasta do projeto e limites.
+3. Acompanhe os eventos e abra a tarefa para ver seu checkpoint.
+4. Ao terminar, baixe o relatório em Markdown.
+
+Para servir a versão compilada:
+
+```powershell
+npm run build
+npm start
+```
+
+Painel e API em **http://127.0.0.1:4310**. `npm run open` também inicia o servidor e abre o navegador.
+
+## Conectar ao OpenCode real
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```
+
+Se `.env` já existir, edite-o diretamente para preservar sua configuração.
+
+Edite `.env`:
+
+```dotenv
+AUTOPILOT_MODE=opencode
+WORKSPACE_ROOT=E:/meus-projetos
+AUTOPILOT_DB=./data/autopilot-real.sqlite
+```
+
+Mantenha o OpenCode aberto e reinicie **o Autopilot**. Sem `OPENCODE_URL`, o cliente oficial descobre o serviço local e sua autenticação com `Service.discover()`. O Autopilot não inicia nem encerra o serviço compartilhado.
+
+Para um servidor explícito, configure `OPENCODE_URL` e, se necessário, `OPENCODE_TOKEN` (Bearer). `OPENCODE_MODEL=provider/model` é opcional; vazio usa o padrão do OpenCode. Provedores e credenciais continuam no OpenCode.
+
+```powershell
+npm run opencode:check
+```
+
+O diagnóstico cria uma sessão **vazia**, consulta os endpoints, solicita interrupção e remove apenas essa sessão. Não envia prompt nem consome IA. O contrato utilizado foi conferido com OpenCode **2.5.1** e cliente **`@opencode/client` 2.6.3**.
+
+Por padrão, as tarefas só aceitam pastas existentes dentro de `WORKSPACE_ROOT`, verificando também o destino real de links/junctions. Com `AUTOPILOT_ANY_WORKSPACE=1` no `.env`, qualquer pasta do PC é aceita (basta digitar o caminho completo no formulário). Use primeiro um repositório descartável para experimentar a execução real.
+
+## O que está implementado
+
+- React responsivo: visão geral, fila, pesquisa, eventos, limites e relatórios.
+- **Instruções via .md:** em **Nova tarefa**, anexe um arquivo `.md`/`.markdown` (até 256 KB / 100.000 caracteres); o conteúdo é salvo com a tarefa, pode ser editado no formulário, entra no prompt do agente como instruções detalhadas (subordinado às fronteiras do Autopilot), aparece no detalhe e no relatório. Com o .md anexado, o campo Objetivo é opcional — vazio, ele é derivado do primeiro título `#` do arquivo.
+- **Continuar sessão exportada do OpenCode:** em **Nova tarefa**, selecione a exportação JSON (até 64 MiB), inclusive arquivos **sem extensão** como `sessao`; não precisa renomear. O formato é validado pelo conteúdo. Aceita UTF-8 e UTF-16 com BOM do Windows. A leitura e análise rodam em um worker, com indicador de carregamento e envio bloqueado até terminar. O painel mostra título, contagem de mensagens e prévia da transcrição; o servidor extrai mensagens de usuário/assistente e resumo das ferramentas, omite raciocínio interno e saídas das ferramentas e redige padrões comuns de credenciais. A transcrição fica limitada a 100.000 caracteres e o JSON bruto não é persistido. O agente recebe o histórico para conferir o workspace e continuar o trabalho; com a exportação anexada, o Objetivo é opcional. A transcrição aparece no detalhe e no relatório.
+- **Orquestração por tarefa:** escolha do modelo e do agente orquestrador entre os disponíveis no OpenCode, seleção dos subagentes para delegação (ex.: `explore`, `general`) e limite de subagentes simultâneos (1–8, padrão 3). O prompt manda o orquestrador delegar só as partes independentes, integrar e verificar o resultado; subagente desconhecido é erro de configuração, sem retry automático.
+- Conversa pública da sessão, alterações em diff e autorizações no painel.
+- **Autonomia total por tarefa (padrão):** prompt de conclusão sem perguntas, aprovação automática de permissões (uma vez cada, auditada), resposta automática a formulários/perguntas, empurrão por inatividade, continuação quando o agente sinaliza incompleto, reparo na mesma sessão após validação reprovada e retry automático com backoff e contexto da tentativa anterior.
+- API Express local e atualização do painel por SSE.
+- SQLite em WAL para tarefas, checkpoints, eventos e histórico de tentativas.
+- Prioridade e ordem de chegada; concorrência limitada a **uma tarefa**.
+- Trava de processo por banco para impedir dois supervisores sobre a mesma fila.
+- IDs de sessão e mensagem persistidos **antes** das chamadas ao OpenCode.
+- Recuperação de sessões em andamento, sem reenviar objetivos.
+- Interrupção individual, parada global persistente e cancelamento de jobs registrados no OpenCode.
+- Limites por tarefa: duração por tentativa, inatividade, tokens e custo **acumulados entre tentativas** (retry não multiplica o orçamento).
+- Tentativas automáticas limitadas com backoff (5s→60s) e contexto da falha anterior; retry manual continua disponível e zera ciclos/orçamento.
+- **Longa duração:** em Nova tarefa, **Aplicar longa duração — 8 horas** configura autonomia total, `maxTokens=0` (sem teto de tokens), 100 ciclos e até 10 tentativas. Tempo pode ser ajustado até 24h por janela de execução; custo continua limitado ao valor escolhido. Tokens reportados incluem entrada e cache repetidos a cada interação e podem atingir milhões antes de completar horas de trabalho.
+- **0 = ilimitado:** vale para custo, tokens, tempo, inatividade, tentativas e ciclos. O botão **Sem limites — zerar todos** configura esses seis campos em zero. O consumo continua sendo contabilizado; concluir o objetivo ou cancelar manualmente encerra normalmente. Inatividade zero desativa o temporizador de inatividade.
+- **Editar limites de tarefas existentes:** no detalhe, clique em **Editar limites**, altere os valores (ou **Zerar todos — ilimitado**) e salve. Funciona na fila, em execução, validação, pausa e falha. Preserva sessão, consumo e horário inicial; o novo limite de tempo é contado desde o início da janela atual, inclusive durante a validação. Se a tarefa já parou, **Retomar sessão** continua o histórico com os limites salvos e um novo prazo de execução. Uma interrupção já solicitada precisa terminar antes de retomar.
+- **Retomar por 8h:** no detalhe de uma tarefa pausada, continua na mesma sessão, com mais 8h e até 100 novos ciclos, sem teto de tokens. Preserva histórico, tentativa e consumo acumulado; não aumenta nem zera o limite de custo. Exige fila livre e interrupção confirmada. O trabalho termina quando o objetivo for concluído, mesmo antes das 8h.
+- `maxCycles` controla continuações/reparos separadamente de `maxAttempts` (novas sessões). Registros antigos sem `maxCycles` conservam o limite anterior. Esgotar ciclos com `AUTOPILOT_CONTINUE` pausa com motivo explícito, em vez de declarar conclusão.
+- **Etapas em sequência:** abra uma tarefa e clique em **Adicionar próxima etapa (.md ou texto)**. Anexe o segundo arquivo ou descreva o próximo objetivo. A etapa é salva na fila com `dependsOnTaskId` e só inicia após a anterior concluir com sucesso, inclusive sua validação. É possível cadastrar enquanto a primeira trabalha ou depois de concluída; repita na segunda para encadear a terceira. Falha/pausa/cancelamento da anterior mantém a seguinte aguardando, sem bloquear tarefas independentes. Cada etapa usa uma nova sessão com o resultado público da anterior como contexto, no projeto preselecionado, e possui orçamento próprio.
+- Validação via comando configurado ou **descoberto no workspace**, com código de saída, saída limitada a 64 KB e interrupção da árvore de processos.
+- Exportação de resultado e evidências em Markdown.
+- No modo supervisionado, pedidos de permissão são autorizados uma vez ou rejeitados pelo painel e formulários são respondidos no OpenCode.
+
+### Estados e recuperação
+
+```text
+pendente → executando → validando (opcional) → concluída
+                    ↘ pausada / falha / cancelada
+pausada ou falha → nova tentativa (automática na autonomia total; manual na supervisionada)
+```
+
+Se a conexão cair, a fila aguarda reconciliação da mesma sessão. Um envio de resultado incerto não é repetido na mesma sessão: na autonomia total, depois da interrupção confirmada, a tarefa volta para a fila como nova tentativa com backoff e contexto, sem reenviar o objetivo à sessão antiga. **Liberar fila** inicia pendências; **Nova tentativa** inicia outra sessão manualmente, dentro do máximo autorizado.
+
+Uma reinicialização durante validação não repete o comando: na autonomia total a tarefa é marcada recuperável e volta para a fila (a nova tentativa confere o estado antes de repetir); na supervisionada, pausa a tarefa e a fila para revisão. Em encerramento normal, os validadores recebem cancelamento e apenas a tarefa ativa é pausada — a fila não fica pausada globalmente após o restart e, na autonomia total, a tarefa ativa é retomada automaticamente. Em encerramento forçado do processo/máquina, confira processos externos antes de liberar a fila.
+
+Modelo ou agente desconhecido é rejeitado na criação quando o catálogo do OpenCode pode ser lido (e revalidado na execução), com o motivo específico na tarefa — esse erro de configuração não entra no retry automático. Aguardar autorização ou resposta não conta como inatividade; na autonomia total, permissão/formulário é resolvido no ciclo seguinte e inatividade vira um empurrão de continuação antes de qualquer pausa.
+
+Os limites de tokens/custo são **observacionais**, consultados a cada ciclo (~2 s, além da latência de rede): o passo corrente do modelo pode ultrapassá-los antes da interrupção. O custo depende dos valores reportados pelo provedor, não de uma verificação de faturamento. Tokens e custo acumulam entre tentativas da mesma tarefa; a tentativa anterior permanece arquivada em SQLite.
+
+Na autonomia total, uma sessão que termina sem comando configurado passa pela validação descoberta no workspace; se nada for descoberto, vale o protocolo do prompt (`AUTOPILOT_DONE`/`AUTOPILOT_CONTINUE`). No modo demo, inclusive os comandos de validação são simulados e não executados.
+
+A autonomia total não autoriza push, deploy, publicação, compras nem alterações de permissões/contas: o prompt mantém essas fronteiras e os limites da tarefa continuam valendo.
+
+### Escopo desta versão
+
+O painel aceita apenas acesso local (`127.0.0.1`), com verificação de Host e Origin. Permissões do agente são herdadas do OpenCode. A restrição de pasta impede cadastrar projetos fora da raiz, mas **não é um sandbox para ferramentas do agente**; isolamento de execução demanda ambiente restrito.
+
+O backend acompanha estado e consumo por consultas à API; o SSE é entre o Autopilot e o painel. O histórico registra transições do supervisor, não uma cópia integral das ferramentas/eventos internos do OpenCode.
+
+Os diffs dependem dos snapshots disponibilizados pelo OpenCode. Em pastas sem controle de versão, a lista pode ficar vazia mesmo quando houve criação de arquivos; o resultado e a validação continuam disponíveis.
+
+Próximas etapas do roadmap original:
+
+- [ ] Worktrees, isolamento e sessões paralelas.
+- [ ] Dependências entre tarefas e janelas de horário.
+- [ ] Telegram e acesso remoto autenticado.
+- [ ] Supervisor para decomposição e replanejamento limitado de objetivos.
+- [ ] Orçamentos agregados entre subtarefas e provedores (entre tentativas da mesma tarefa já acumula).
+
+## Desenvolvimento
+
+```powershell
+npm run check          # TypeScript
+npm test               # testes determinísticos, sem IA
+npm run build          # verificação de tipos + build do painel
+npm run opencode:check # diagnóstico do serviço real, sem prompt
+npm run permissions:check # verifica permissões reais, sem chamar modelo
+npm run doctor         # verifica configuração, modelo e disponibilidade
+```
+
+### Verificar uma execução real
+
+```powershell
+npm run smoke:real -- --run
+```
+
+**Esse comando chama o modelo configurado.** Exige fila vazia e liberada, cria uma pasta descartável dentro de `data/smoke-real`, pede um único arquivo e verifica seu conteúdo por um comando determinístico. A tarefa e o relatório ficam no painel. Há limite de 3 minutos, uma tentativa e US$ 1 de custo reportado. O teste não altera os arquivos do aplicativo.
+
+### Verificar o modo supervisionado com IA real
+
+```powershell
+npm run smoke:supervised -- --run [--compare]
+```
+
+Cria um projeto descartável em `data/supervised-smoke/` com banco próprio, enfileira dois objetivos (corrigir código + documentar) e acompanha o ciclo completo de planejamento, segunda leitura, execução, testes reais do backend e auditoria, com sessões distintas por etapa. `--compare` roda o mesmo objetivo no modo clássico para comparação. O relatório fica em `smoke-result.json` dentro da pasta da execução.
+
+```text
+server/
+  adapter.ts      # cliente oficial V2 e simulador
+  scheduler.ts    # execução, limites, checkpoints e recuperação
+  supervisor.ts   # máquina de estados do modo supervisionado
+  supervised-store.ts   # tabelas aditivas, fila e reserva do projeto
+  supervised-protocol.ts # requisitos, parsers de teste e auditoria
+  supervised-files.ts    # backup, revisões e restauração
+  store.ts        # SQLite e auditoria
+  validator.ts    # execução e interrupção da validação
+  validation-discovery.ts # descobre o comando de teste do workspace
+  opencode-public.ts    # projeções públicas, sanitização e respostas autônomas
+  config.ts       # raiz do projeto, porta e versão do Node
+  workspace.ts    # verificação da raiz autorizada
+  app.ts          # rotas HTTP e SSE
+  index.ts        # inicialização e encerramento
+shared/types.ts   # contratos compartilhados
+src/             # painel React
+tests/           # testes do ciclo de execução
+scripts/         # diagnóstico da integração
+```
+
+### API local
+
+| Método | Rota | Finalidade |
+|---|---|---|
+| GET | `/api/state` | Estado atual |
+| GET | `/api/events` | Stream SSE de snapshots |
+| POST | `/api/tasks` | Cadastrar tarefa |
+| POST | `/api/tasks/:id/cancel` | Cancelar |
+| POST | `/api/tasks/:id/retry` | Autorizar nova tentativa |
+| POST | `/api/control/pause` | Parada global |
+| POST | `/api/control/resume` | Liberar pendências |
+| GET | `/api/tasks/:id/report` | Relatório Markdown |
+| GET | `/api/opencode/options` | Modelos e agentes disponíveis |
+| GET | `/api/tasks/:id/session` | Conversa pública, diffs e permissões |
+| POST | `/api/tasks/:id/permissions/:requestID` | Autorizar uma vez ou rejeitar |
+
+POSTs usam `Content-Type: application/json`. Configuração e segredos ficam fora dos prompts e não são enviados ao navegador.
+
+Referências: [API V2](https://opencode.ai/docs/build/api), [cliente oficial](https://opencode.ai/docs/build/client).
+
+Decisões e fluxo de recuperação: [docs/architecture.md](docs/architecture.md).

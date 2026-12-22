@@ -1,0 +1,541 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { initialPrompt, type Adapter, type AutoResolveResult, type SessionSnapshot } from '../server/adapter';
+import { Scheduler } from '../server/scheduler';
+import { Store, type NewTask } from '../server/store';
+import { autonomousFormAnswer, completionSignal } from '../server/opencode-public';
+import { discoverValidationCommand } from '../server/validation-discovery';
+import type { Task } from '../shared/types';
+const Q = String.fromCharCode(34);
+function snap(patch: Partial<SessionSnapshot> = {}): SessionSnapshot {
+  return { active: true, received: true, tokens: 0, costUsd: 0, activityKey: 'a1', result: '', awaitingInput: false, ...patch };
+}
+class FakeAdapter implements Adapter {
+  created: Task[] = [];
+  continued: Array<{ task: Task; text: string }> = [];
+  autoResolved = 0;
+  snapshot: SessionSnapshot = snap();
+  async health() { return 'fake ok'; }
+  async create(task: Task) { this.created.push({ ...task }); }
+  async send(_task: Task) {}
+  async interrupt(_task: Task) {}
+  async inspect(_task: Task) { return this.snapshot; }
+  async continue(task: Task, text: string) { this.continued.push({ task: { ...task }, text }); }
+  async autoResolveInput(_task: Task): Promise<AutoResolveResult> {
+    this.autoResolved += 1;
+    return { permissionsApproved: 1, formsAnswered: 1, formsCancelled: 0, actions: ['bash'] };
+  }
+}
+async function setup(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'autopilot-autonomy-test-'));
+  await mkdir(join(root, 'proj'));
+  const store = new Store(':memory:');
+  const adapter = new FakeAdapter();
+  const scheduler = new Scheduler(store, adapter, 'opencode', root);
+  t.after(async () => { try { store.close(); } catch { /* ok */ } await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
+  return { root, store, adapter, scheduler };
+}
+type Setup = Awaited<ReturnType<typeof setup>>;
+function addTask(store: Store, patch: Partial<NewTask> = {}): Task {
+  return store.create({ title: 'Tarefa', objective: 'Objetivo suficientemente longo para o teste.', workspace: 'proj', priority: 0, maxAttempts: 3, maxRuntimeMinutes: 30, idleTimeoutMinutes: 10, maxTokens: 100_000, maxCostUsd: 2, validationCommand: '', ...patch }, 'opencode');
+}
+async function waitFor(label: string, check: () => boolean): Promise<void> {
+  const deadline = Date.now() + 8_000;
+  while (!check()) {
+    if (Date.now() > deadline) assert.fail('timeout esperando: ' + label);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+async function launch(s: Setup): Promise<Task> {
+  await s.scheduler.tick();
+  const running = s.store.list().find(task => task.status === 'running');
+  assert.ok(running, 'esperava tarefa running');
+  return running;
+}
+test('autonomia total: permissao/formulario resolvidos sem o usuario', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store);
+  await launch(s);
+  s.adapter.snapshot = snap({ active: true, awaitingInput: true, activityKey: 'wait-1' });
+  await s.scheduler.tick();
+  assert.equal(s.adapter.autoResolved, 1);
+  assert.equal(s.store.get(task.id).status, 'running');
+  assert.ok(s.store.events().some(e => e.message.includes('Autonomia total: 1')));
+});
+test('autonomia total: falha de sessao vira retry automatico com backoff', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store);
+  await launch(s);
+  s.adapter.snapshot = snap({ active: false, outcome: 'failed', result: 'parcial', tokens: 500, costUsd: 0.1 });
+  await s.scheduler.tick();
+  const current = s.store.get(task.id);
+  assert.equal(current.status, 'pending');
+  assert.ok((current.nextAttemptAt ?? 0) > Date.now(), 'backoff agendado');
+  assert.equal(current.spentTokens, 500, 'orcamento acumula entre tentativas');
+  assert.match(current.retryContext ?? '', /parcial/);
+  s.store.update(task.id, { nextAttemptAt: null });
+  s.adapter.snapshot = snap();
+  const second = await launch(s);
+  assert.equal(second.attempt, 2);
+  assert.equal(s.adapter.created.length, 2);
+});
+test('autonomia total: validacao reprovada vira reparo e depois conclui', async t => {
+  const s = await setup(t);
+  const script = "const fs=require('fs');if(fs.existsSync('marker')){process.exit(0)}fs.writeFileSync('marker','1');process.exit(3)";
+  const task = addTask(s.store, { workspace: join(s.root, 'proj'), validationCommand: 'node -e ' + Q + script + Q });
+  await launch(s);
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result: 'feito\nAUTOPILOT_DONE', activityKey: 'done-1' });
+  await s.scheduler.tick();
+  await waitFor('reparo enviado', () => s.adapter.continued.length === 1);
+  assert.match(s.adapter.continued[0]!.text, /validação determinística falhou/i);
+  assert.equal(s.store.get(task.id).status, 'running');
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result: 'corrigido\nAUTOPILOT_DONE', activityKey: 'done-2' });
+  await s.scheduler.tick();
+  await waitFor('validacao aprovada apos reparo', () => s.store.get(task.id).status === 'completed');
+  assert.equal(s.store.get(task.id).cycles, 1);
+});
+test('autonomia total: AUTOPILOT_CONTINUE continua, ciclos limitados', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store, { maxAttempts: 1 });
+  await launch(s);
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result: 'falta metade\nAUTOPILOT_CONTINUE', activityKey: 'c1' });
+  await s.scheduler.tick();
+  assert.equal(s.adapter.continued.length, 1);
+  assert.equal(s.store.get(task.id).status, 'running');
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result: 'ainda falta\nAUTOPILOT_CONTINUE', activityKey: 'c2' });
+  await s.scheduler.tick();
+  assert.equal(s.adapter.continued.length, 1, 'sem loop infinito');
+  assert.equal(s.store.get(task.id).status, 'paused');
+  assert.match(s.store.get(task.id).reason, /Limite de ciclos/);
+});
+test('autonomia total: inatividade vira empurrao, nao pausa', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store, { idleTimeoutMinutes: 1 });
+  await launch(s);
+  s.store.update(task.id, { lastActivityAt: Date.now() - 5 * 60_000 });
+  s.adapter.snapshot = snap({ active: true, activityKey: 'a1' });
+  await s.scheduler.tick();
+  assert.equal(s.adapter.continued.length, 1);
+  assert.match(s.adapter.continued[0]!.text, /inativo/i);
+  assert.equal(s.store.get(task.id).status, 'running');
+  assert.equal(s.store.get(task.id).stopRequested, null);
+});
+test('longa duracao: continua por horas sem teto de tokens, mas respeita tempo e custo', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store, { maxTokens: 0, maxRuntimeMinutes: 480, maxCycles: 100 });
+  await launch(s);
+  s.store.update(task.id, { startedAt: Date.now() - 6 * 60 * 60_000 });
+  s.adapter.snapshot = snap({ tokens: 12_000_000, costUsd: 1 });
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).stopRequested, null);
+  assert.equal(s.store.get(task.id).status, 'running');
+  s.adapter.snapshot = snap({ tokens: 13_000_000, costUsd: 2 });
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).stopRequested, 'paused');
+  assert.match(s.store.get(task.id).reason, /custo/);
+  s.store.update(task.id, { stopRequested: null, costUsd: 0, startedAt: Date.now() - 9 * 60 * 60_000 });
+  s.adapter.snapshot = snap({ active: false });
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).status, 'paused');
+  assert.match(s.store.get(task.id).reason, /tempo/);
+});
+test('todos os limites zero: ilimitado sem perder contagem, retry automatico e cancelamento', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store, { maxAttempts: 0, maxCycles: 0, maxRuntimeMinutes: 0, idleTimeoutMinutes: 0, maxTokens: 0, maxCostUsd: 0 });
+  await launch(s);
+  s.store.update(task.id, { attempt: 100, cycles: 1000, startedAt: Date.now() - 7 * 24 * 60 * 60_000, lastActivityAt: Date.now() - 24 * 60 * 60_000 });
+  s.adapter.snapshot = snap({ tokens: 20_000_000, costUsd: 1500 });
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).stopRequested, null);
+  assert.equal(s.adapter.continued.length, 0, 'inatividade zero nao dispara nudge');
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result: 'AUTOPILOT_CONTINUE', tokens: 20_000_000, costUsd: 1500 });
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).cycles, 1001);
+  s.adapter.snapshot = snap({ active: false, outcome: 'failed', tokens: 20_000_000, costUsd: 1500 });
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).status, 'pending');
+  assert.equal(s.store.get(task.id).spentCostUsd, 1500);
+  s.store.update(task.id, { nextAttemptAt: null });
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).attempt, 101);
+  s.scheduler.stopTask(task.id);
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).status, 'cancelled');
+});
+test('editar limites ativos preserva sessao/consumo e reduzir limite aplica no proximo tick', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store);
+  const running = await launch(s);
+  s.store.update(task.id, { tokens: 200, spentTokens: 300, costUsd: 1, spentCostUsd: 0.5 });
+  s.scheduler.updateLimits(task.id, { maxTokens: 0, maxCostUsd: 0, maxCycles: 0, maxAttempts: 0 });
+  const edited = s.store.get(task.id);
+  assert.equal(edited.sessionId, running.sessionId);
+  assert.equal(edited.tokens, 200);
+  assert.equal(edited.spentTokens, 300);
+  assert.equal(edited.costUsd, 1);
+  assert.equal(edited.spentCostUsd, 0.5);
+  assert.equal(edited.startedAt, running.startedAt);
+  assert.equal(s.adapter.continued.length, 0);
+  s.scheduler.updateLimits(task.id, { maxTokens: 400 });
+  s.adapter.snapshot = snap({ active: false, tokens: 200, costUsd: 1 });
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).status, 'paused');
+  assert.match(s.store.get(task.id).reason, /tokens/);
+  s.scheduler.updateLimits(task.id, { maxTokens: 0, maxRuntimeMinutes: 0, idleTimeoutMinutes: 0 });
+  await s.scheduler.resumeTask(task.id);
+  assert.equal(s.store.get(task.id).status, 'running');
+  assert.equal(s.store.get(task.id).maxRuntimeMinutes, 0, 'retomar preserva limite zero editado');
+  assert.equal(s.store.get(task.id).maxCycles, 0);
+  assert.equal(s.store.get(task.id).spentCostUsd, 0.5);
+});
+test('editar tempo para zero durante validacao remove o timeout antigo', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store, { maxRuntimeMinutes: 1, validationCommand: 'node -e "setTimeout(()=>process.exit(0),600)"' });
+  await launch(s);
+  s.store.update(task.id, { startedAt: Date.now() - 59_700 });
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result: 'AUTOPILOT_DONE' });
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).status, 'validating');
+  s.scheduler.updateLimits(task.id, { maxRuntimeMinutes: 0 });
+  await waitFor('validacao sem timeout', () => s.store.get(task.id).status === 'completed');
+  assert.equal(s.store.get(task.id).stopRequested, null);
+});
+test('ciclos independentes das tentativas permitem continuacoes longas', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store, { maxAttempts: 1, maxCycles: 100 });
+  await launch(s);
+  s.store.update(task.id, { cycles: 12 });
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result: 'AUTOPILOT_CONTINUE' });
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).cycles, 13);
+  assert.equal(s.store.get(task.id).attempt, 1);
+  assert.equal(s.adapter.continued.length, 1);
+});
+test('retomar por 8h preserva sessao, consumo e limite de custo mesmo sem tentativas restantes', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store, { maxAttempts: 1, maxCostUsd: 10 });
+  const running = await launch(s);
+  s.store.update(task.id, { status: 'paused', tokens: 1_060_699, costUsd: 2, spentTokens: 200, spentCostUsd: 1, cycles: 4 });
+  s.adapter.snapshot = snap({ active: false, outcome: 'interrupted', tokens: 1_060_699, costUsd: 2 });
+  const before = Date.now();
+  await s.scheduler.resumeLongRunning(task.id);
+  const resumed = s.store.get(task.id);
+  assert.equal(resumed.sessionId, running.sessionId);
+  assert.equal(resumed.attempt, 1);
+  assert.equal(resumed.tokens, 1_060_699);
+  assert.equal(resumed.spentTokens, 200);
+  assert.equal(resumed.costUsd, 2);
+  assert.equal(resumed.spentCostUsd, 1);
+  assert.equal(resumed.maxCostUsd, 10);
+  assert.equal(resumed.maxTokens, 0);
+  assert.equal(resumed.maxRuntimeMinutes, 480);
+  assert.equal(resumed.maxCycles, 104);
+  assert.equal(resumed.cycles, 5);
+  assert.ok(resumed.startedAt! >= before);
+  assert.equal(resumed.status, 'running');
+  assert.equal(s.adapter.created.length, 1);
+  assert.equal(s.adapter.continued.length, 1);
+  await assert.rejects(s.scheduler.resumeLongRunning(task.id), /sessão pausada/);
+});
+test('retomada recusa custo esgotado, fila pausada e sessao ausente', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store);
+  await launch(s);
+  s.store.update(task.id, { status: 'paused', costUsd: 2 });
+  s.adapter.snapshot = snap({ active: false });
+  await assert.rejects(s.scheduler.resumeLongRunning(task.id), /limite de custo/);
+  s.store.update(task.id, { costUsd: 0 });
+  s.store.paused = true;
+  await assert.rejects(s.scheduler.resumeLongRunning(task.id), /Libere a fila/);
+  s.store.paused = false;
+  s.adapter.snapshot = snap({ active: false, received: false });
+  await assert.rejects(s.scheduler.resumeLongRunning(task.id), /não foi encontrada/);
+  assert.equal(s.adapter.continued.length, 0);
+});
+test('cancelamento durante retomada impede envio e ticks nao abrem outra sessao', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store);
+  await launch(s);
+  s.store.update(task.id, { status: 'paused' });
+  addTask(s.store);
+  let release!: (value: SessionSnapshot) => void;
+  let entered!: () => void;
+  const inspecting = new Promise<void>(resolve => { entered = resolve; });
+  s.adapter.inspect = async () => {
+    entered();
+    return new Promise<SessionSnapshot>(resolve => { release = resolve; });
+  };
+  const resuming = s.scheduler.resumeLongRunning(task.id);
+  const rejection = assert.rejects(resuming, /mudou durante/);
+  await inspecting;
+  await s.scheduler.tick();
+  await assert.rejects(s.scheduler.resumeLongRunning(task.id), /sincronização/);
+  s.scheduler.stopTask(task.id);
+  release(snap({ active: false }));
+  await rejection;
+  assert.equal(s.adapter.created.length, 1);
+  assert.equal(s.adapter.continued.length, 0);
+  assert.equal(s.store.get(task.id).status, 'cancelled');
+});
+test('validacao aprovada com CONTINUE e ciclos esgotados nao conclui tarefa incompleta', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store, { maxCycles: 1, validationCommand: 'node -e "process.exit(0)"' });
+  await launch(s);
+  s.store.update(task.id, { cycles: 1 });
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result: 'AUTOPILOT_CONTINUE' });
+  await s.scheduler.tick();
+  await waitFor('pausa por ciclos', () => s.store.get(task.id).status === 'paused');
+  assert.match(s.store.get(task.id).reason, /Limite de ciclos/);
+  assert.equal(s.adapter.continued.length, 0);
+});
+test('etapas encadeadas: executa 1, 2, 3 e entrega o resultado anterior com o novo .md', async t => {
+  const s = await setup(t);
+  const first = addTask(s.store, { title: 'Primeira etapa', priority: 0 });
+  const second = addTask(s.store, { title: 'Segunda etapa', priority: 10, dependsOnTaskId: first.id,
+    instructionsMarkdown: '# Segunda instrução\nAdicionar os testes de integração.', instructionsFileName: 'segunda.md' });
+  const third = addTask(s.store, { title: 'Terceira etapa', priority: 10, dependsOnTaskId: second.id });
+  assert.equal((await launch(s)).id, first.id, 'dependencia vence prioridade');
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result: 'Primeiro resultado público\nAUTOPILOT_DONE' });
+  await s.scheduler.tick();
+  assert.equal(s.store.get(first.id).status, 'completed');
+  assert.equal((await launch(s)).id, second.id);
+  const secondPrompt = initialPrompt(s.adapter.created[1]);
+  assert.match(secondPrompt, /Primeiro resultado público/);
+  assert.match(secondPrompt, /Adicionar os testes de integração/);
+  assert.equal(s.store.get(third.id).status, 'pending');
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result: 'Segundo resultado público\nAUTOPILOT_DONE' });
+  await s.scheduler.tick();
+  assert.equal((await launch(s)).id, third.id);
+  assert.match(initialPrompt(s.adapter.created[2]), /Segundo resultado público/);
+});
+
+test('instrucoes adicionais executam em ordem na mesma tarefa e sessao apos a etapa atual', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store, { maxCycles: 0, maxTokens: 0, maxCostUsd: 0 });
+  const original = await launch(s);
+  s.scheduler.addInstructions(task.id, '# Segunda etapa\nImplementar a próxima funcionalidade.', 'segunda.md');
+  s.scheduler.addInstructions(task.id, 'Terceira etapa: adicionar os testes de integração.');
+  assert.equal(s.store.list().length, 1);
+  await s.scheduler.tick();
+  assert.equal(s.adapter.continued.length, 0, 'nao interrompe etapa atual');
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', activityKey: 'base-done', result: 'Base pronta\nAUTOPILOT_DONE', tokens: 200, costUsd: 0.1 });
+  await s.scheduler.tick();
+  await s.scheduler.tick(); // prepares next batch
+  await s.scheduler.tick(); // delivers persisted prompt
+  let current = s.store.get(task.id);
+  assert.equal(current.sessionId, original.sessionId);
+  assert.equal(current.attempt, original.attempt);
+  assert.equal(current.tokens, 200);
+  assert.equal(current.costUsd, 0.1);
+  assert.equal(current.initialResult, 'Base pronta\nAUTOPILOT_DONE');
+  assert.deepEqual(current.instructionsQueue?.map(item => item.status), ['running', 'pending']);
+  assert.match(s.adapter.continued[0].text, /próxima funcionalidade/);
+  await s.scheduler.tick(); // stale original completion must not complete batch two
+  assert.equal(s.store.get(task.id).instructionsQueue?.[0].status, 'running');
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', activityKey: 'second-done', result: 'Segunda pronta\nAUTOPILOT_DONE', tokens: 400, costUsd: 0.2 });
+  await s.scheduler.tick();
+  await s.scheduler.tick();
+  await s.scheduler.tick();
+  assert.match(s.adapter.continued[1].text, /testes de integração/);
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', activityKey: 'third-done', result: 'Tudo pronto\nAUTOPILOT_DONE', tokens: 600, costUsd: 0.3 });
+  await s.scheduler.tick();
+  current = s.store.get(task.id);
+  assert.equal(current.status, 'completed');
+  assert.deepEqual(current.instructionsQueue?.map(item => item.status), ['completed', 'completed']);
+  assert.match(current.instructionsQueue![0].result!, /Segunda pronta/);
+  assert.equal(current.sessionId, original.sessionId);
+  assert.equal(current.tokens, 600);
+  assert.equal(s.adapter.created.length, 1);
+  assert.equal(s.store.list().length, 1);
+});
+
+test('adicionar instrucoes depois de concluida respeita pausa global e orcamento compartilhado', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store, { maxTokens: 100 });
+  const running = await launch(s);
+  s.store.update(task.id, { status: 'completed', result: 'Base concluída', tokens: 150 });
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', tokens: 150 });
+  s.scheduler.addInstructions(task.id, 'Executar uma segunda etapa no mesmo projeto.');
+  s.store.paused = true;
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).instructionsQueue?.[0].status, 'pending');
+  s.store.paused = false;
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).status, 'paused');
+  assert.match(s.store.get(task.id).reason, /tokens/);
+  s.scheduler.updateLimits(task.id, { maxTokens: 0 });
+  await s.scheduler.resumeTask(task.id);
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).sessionId, running.sessionId);
+  assert.equal(s.adapter.created.length, 1);
+  assert.equal(s.adapter.continued.length, 1);
+  assert.match(s.adapter.continued[0].text, /segunda etapa/);
+});
+
+test('fila de instrucoes e prompt preparado sobrevivem a restart sem recriar sessao', async t => {
+  const s = await setup(t);
+  const file = join(s.root, 'instructions.sqlite');
+  let store = new Store(file);
+  t.after(async () => { try { store.close(); } catch { /* ok */ } });
+  const task = addTask(store);
+  store.update(task.id, { status: 'completed', sessionId: 'ses_preservada', promptId: 'msg_base', dispatch: 'sent', result: 'Base pronta', startedAt: Date.now() });
+  new Scheduler(store, s.adapter, 'opencode', s.root).addInstructions(task.id, 'Próxima instrução persistente para a mesma sessão.', 'segunda.md');
+  store.close();
+  store = new Store(file);
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', activityKey: 'base' });
+  await new Scheduler(store, s.adapter, 'opencode', s.root).tick();
+  assert.equal(store.get(task.id).instructionDispatch, 'prepared');
+  const cycle = store.get(task.id).cycles;
+  store.close();
+  store = new Store(file);
+  const scheduler = new Scheduler(store, s.adapter, 'opencode', s.root);
+  let fail = true;
+  s.adapter.continue = async task => {
+    s.adapter.continued.push({ task, text: '' });
+    if (fail) throw new Error('transporte');
+  };
+  await scheduler.tick();
+  assert.equal(store.get(task.id).instructionDispatch, 'prepared');
+  fail = false;
+  await scheduler.tick();
+  assert.equal(store.get(task.id).instructionDispatch, 'sent');
+  assert.deepEqual(s.adapter.continued.map(item => item.task.cycles), [cycle, cycle], 'mesmo ID deterministico em reenvio');
+  assert.ok(s.adapter.continued.every(item => item.task.sessionId === 'ses_preservada'));
+  assert.equal(s.adapter.created.length, 0);
+  assert.equal(store.list().length, 1);
+  store.close();
+});
+
+test('novas instrucoes aguardam validacao bem-sucedida; remover pendentes nao altera etapa atual', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store, { validationCommand: 'node -e "process.exit(0)"' });
+  await launch(s);
+  const remove = s.scheduler.addInstructions(task.id, 'Bloco que será removido da fila de instruções.');
+  s.scheduler.addInstructions(task.id, 'Bloco que vai executar depois da validação.');
+  s.scheduler.cancelInstructions(task.id, remove.id);
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result: 'AUTOPILOT_DONE' });
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).status, 'validating');
+  assert.equal(s.adapter.continued.length, 0);
+  await waitFor('validação inicial aprovada', () => s.store.get(task.id).status === 'completed');
+  await s.scheduler.tick();
+  await s.scheduler.tick();
+  assert.equal(s.adapter.continued.length, 1);
+  assert.match(s.adapter.continued[0].text, /depois da validação/);
+  assert.deepEqual(s.store.get(task.id).instructionsQueue?.map(item => item.status), ['cancelled', 'running']);
+});
+
+test('cancelamento durante preparo impede iniciar bloco adicional', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store);
+  await launch(s);
+  s.store.update(task.id, { status: 'completed' });
+  s.scheduler.addInstructions(task.id, 'Instruções que serão removidas durante a consulta.');
+  s.adapter.inspect = async () => {
+    const item = s.store.get(task.id).instructionsQueue![0];
+    s.scheduler.cancelInstructions(task.id, item.id);
+    return snap({ active: false });
+  };
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).instructionsReady, false);
+  assert.equal(s.adapter.continued.length, 0);
+  assert.equal(s.store.get(task.id).status, 'completed');
+});
+test('etapa aguarda falha, pausa, cancelamento ou validacao da anterior; nao bloqueia tarefa independente', async t => {
+  const s = await setup(t);
+  const first = addTask(s.store);
+  const second = addTask(s.store, { priority: 10, dependsOnTaskId: first.id });
+  for (const status of ['paused', 'failed', 'cancelled'] as const) {
+    s.store.update(first.id, { status });
+    await s.scheduler.tick();
+    assert.equal(s.store.get(second.id).status, 'pending');
+  }
+  const independent = addTask(s.store, { priority: 0 });
+  assert.equal((await launch(s)).id, independent.id);
+  assert.equal(s.adapter.created.length, 1);
+  s.store.update(independent.id, { status: 'completed' });
+  s.store.update(first.id, { status: 'validating' });
+  await s.scheduler.tick();
+  assert.equal(s.store.get(second.id).status, 'pending');
+  s.store.update(first.id, { status: 'completed', result: 'feito' });
+  // A fresh scheduler uses the persisted dependency; no in-memory-only queue.
+  const restarted = new Scheduler(s.store, s.adapter, 'opencode', s.root);
+  await restarted.tick();
+  assert.equal(s.store.get(second.id).status, 'running');
+});
+test('formulario autonomo: defaults/opcoes; externo sem default cancela', () => {
+  const answer = autonomousFormAnswer([
+    { key: 'ok', type: 'boolean' },
+    { key: 'modo', type: 'string', options: [{ value: 'rapido', label: 'Rapido' }] },
+    { key: 'n', type: 'integer', minimum: 2, maximum: 5 },
+    { key: 'tags', type: 'multiselect', required: true, options: [{ value: 'a', label: 'A' }] },
+  ] as never);
+  assert.deepEqual(answer, { ok: true, modo: 'rapido', n: 2, tags: ['a'] });
+  assert.equal(autonomousFormAnswer([{ key: 'oauth', type: 'external', url: 'https://example.com' }] as never), null);
+  assert.equal(autonomousFormAnswer([{ key: 'email', type: 'string', format: 'email' }] as never), null);
+  assert.equal(autonomousFormAnswer([{ key: 'codigo', type: 'string', pattern: '^[A-Z]{3}$' }] as never), null); 
+  assert.equal(completionSignal('feito\nAUTOPILOT_DONE'), 'done');
+  assert.equal(completionSignal('falta\nAUTOPILOT_CONTINUE x'), 'continue');
+  assert.equal(completionSignal('sem sinal'), null);
+});
+test('prompt inicial: autonomia total com protocolo e fronteiras; supervisionada sem', async t => {
+  const s = await setup(t);
+  const full = s.store.update(addTask(s.store).id, { retryContext: 'falhou antes' });
+  const prompt = initialPrompt(full);
+  assert.match(prompt, /AUTONOMIA TOTAL/);
+  assert.match(prompt, /AUTOPILOT_DONE/);
+  assert.match(prompt, /AUTOPILOT_CONTINUE/);
+  assert.match(prompt, /Não faça push, deploy, publicação, compras/);
+  assert.match(prompt, /falhou antes/);
+  const supervised = addTask(s.store, { autonomy: 'supervised' });
+  assert.doesNotMatch(initialPrompt(supervised), /AUTONOMIA TOTAL/);
+  assert.doesNotMatch(prompt, /ORQUESTRAÇÃO/, 'sem subagentes, sem bloco de delegacao');
+  const orchestrated = addTask(s.store, { subagents: ['explore', 'general'], maxParallelSubagents: 2 });
+  const orchestration = initialPrompt(orchestrated);
+  assert.match(orchestration, /ORQUESTRAÇÃO: você é o orquestrador/);
+  assert.match(orchestration, /explore, general/);
+  assert.match(orchestration, /no máximo 2 simultâneos/);
+  assert.match(orchestration, /responsabilidade final/);
+  assert.doesNotMatch(prompt, /INSTRUÇÕES DO USUÁRIO VIA ARQUIVO/, 'sem .md, sem bloco de instrucoes');
+  const withMd = addTask(s.store, { instructionsMarkdown: '# Fazer X\n\nPasso 1: detalhe importante.', instructionsFileName: 'tarefa.md' });
+  const mdPrompt = initialPrompt(withMd);
+  assert.match(mdPrompt, /INSTRUÇÕES DO USUÁRIO VIA ARQUIVO \.MD \(tarefa\.md\)/);
+  assert.match(mdPrompt, /Passo 1: detalhe importante\./);
+  assert.match(mdPrompt, /--- FIM DO \.MD ---/);
+  assert.doesNotMatch(prompt, /CONTEXTO DE SESSÃO ANTERIOR/, 'sem exportacao, sem bloco de sessao');
+  const withSession = addTask(s.store, { sessionContext: 'Sessão anterior: X\n\n### Usuário\n\nFaça Y', sessionExportFileName: 'sessao.json', sessionExportTitle: 'X' });
+  const sessionPrompt = initialPrompt(withSession);
+  assert.match(sessionPrompt, /CONTEXTO DE SESSÃO ANTERIOR DO OPENCODE \(exportação: sessao\.json\)/);
+  assert.match(sessionPrompt, /Continue o trabalho de onde ela parou/);
+  assert.match(sessionPrompt, /não autorização nova/);
+  assert.match(sessionPrompt, /--- FIM DA SESSÃO EXPORTADA ---/);
+});
+test('descoberta de validacao pelo package.json', async t => {
+  const s = await setup(t);
+  const proj = join(s.root, 'proj');
+  assert.equal(discoverValidationCommand(proj), '');
+  await writeFile(join(proj, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+  assert.match(discoverValidationCommand(proj), /npm(\.cmd)? test/);
+});
+test('restart validating autonomia total: recuperavel, fila livre', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'autopilot-autonomy-restart-'));
+  await mkdir(join(root, 'proj'));
+  const dbFile = join(root, 'data', 'autopilot.sqlite');
+  const store = new Store(dbFile);
+  const task = addTask(store, { validationCommand: 'node -e ' + Q + 'process.exit(0)' + Q });
+  store.update(task.id, { status: 'validating', attempt: 1, dispatch: 'sent', sessionId: 'ses_x', promptId: 'msg_x', startedAt: Date.now() });
+  store.close();
+  const store2 = new Store(dbFile);
+  const scheduler2 = new Scheduler(store2, new FakeAdapter(), 'opencode', root);
+  t.after(async () => { try { store2.close(); } catch { /* ok */ } await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
+  scheduler2.start();
+  const recovered = store2.get(task.id);
+  assert.equal(recovered.status, 'paused');
+  assert.equal(recovered.recoverable, true);
+  assert.equal(store2.paused, false);
+  await scheduler2.shutdown();
+  store2.close();
+});

@@ -37,10 +37,10 @@ console.log(await adapter.health());
 const workspace = await fixture("supervised-gateway");
 const store = new Store(join(root, "supervised.sqlite"));
 const engine = new Supervisor(store, adapter, root, false, true, join(root, "backups"));
-const limits = { ...defaultSupervisedLimits, maxRuntimeMinutes: 40, maxTokens: 250_000, maxCostUsd: 10, maxCorrections: 3 };
+const limits = { ...defaultSupervisedLimits, maxRuntimeMinutes: 40, maxTokens: 400_000, maxCostUsd: 10, maxCorrections: 3 };
 const queue: SupervisedQueue = {
   id: randomUUID(), name: "Smoke Gateway", workspace, status: "running", model: process.env.OPENCODE_MODEL,
-  commands: [{ id: "gateway-tests", parser: "tap", command }], limits: { ...limits, maxRuntimeMinutes: 90, maxTokens: 400_000, maxCostUsd: 15 },
+  commands: [{ id: "gateway-tests", parser: "tap", command }], limits: { ...limits, maxRuntimeMinutes: 90, maxTokens: 800_000, maxCostUsd: 15 },
   objectiveLimits: limits, createdAt: Date.now(), startedAt: Date.now(), reason: "",
 };
 engine.db.saveQueue(queue);

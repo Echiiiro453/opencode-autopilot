@@ -211,3 +211,19 @@ POSTs usam `Content-Type: application/json`. Configuração e segredos ficam for
 Referências: [API V2](https://opencode.ai/docs/build/api), [cliente oficial](https://opencode.ai/docs/build/client).
 
 Decisões e fluxo de recuperação: [docs/architecture.md](docs/architecture.md).
+
+### Planejamento, memória e comparação de filas supervisionadas
+
+Ao cadastrar uma fila, escolha os modelos de planejamento, execução e auditoria. Sem seleção explícita, o planejamento usa o auditor, que por sua vez herda o executor. A conferência de cobertura usa o auditor. As filas já cadastradas mantêm a seleção anterior.
+
+Cada novo objetivo recebe trechos dos relatórios e das notas dos três últimos objetivos concluídos na mesma fila. O limite por objetivo é de 2.400 caracteres do relatório e 1.200 das notas. Esse histórico é enviado aos modelos das etapas como contexto. As evidências continuam exclusivas da tarefa e da revisão atual.
+
+Em **Comparar estratégias por fila**, os tokens de todas as etapas dos objetivos concluídos são divididos pelo total de requisitos obrigatórios validados, incluindo restrições. Sessões retomadas contam uma única vez. Se faltar consumo, a média fica indisponível. Compare tarefas equivalentes e confira também os objetivos pausados ou falhos, que ficam fora da média.
+
+Todo comando obrigatório precisa de pelo menos um caso aprovado, nenhum caso falho e código de saída zero. Casos obrigatórios individuais continuam exigindo aprovação pelo nome. Uma suíte inteira ignorada bloqueia a conclusão.
+
+### Alertas opcionais pelo Telegram
+
+No arquivo local `.env`, defina `AUTOPILOT_TELEGRAM_TOKEN` com o token do seu bot e `AUTOPILOT_TELEGRAM_CHAT_ID` com o ID da conversa autorizada. Inicie a conversa com o bot antes de reiniciar o Autopilot. Mantenha o arquivo fora do Git. Para desativar, remova as variáveis e reinicie.
+
+No modo OpenCode, o supervisor envia a posição na fila e o estado ao concluir, pausar ou bloquear um objetivo ou registrar falha. O texto omite nomes, código e logs. A entrega é assíncrona, sem reenvio automático. Se o Telegram falhar, a fila continua e o servidor registra um aviso.

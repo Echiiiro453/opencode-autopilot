@@ -19,3 +19,5 @@
 .supervised-panel blockquote { border-left: 2px solid #64748b; padding-left: 12px; color: #a5b0c0; }
 .supervised-panel code { overflow-wrap: anywhere; }
 .supervised-panel button:disabled { opacity: .5; }
+.strategy-table { width: 100%; border-collapse: collapse; font-size: .875rem; }
+.strategy-table th, .strategy-table td { text-align: left; padding: .7rem; border-bottom: 1px solid #8884; overflow-wrap: anywhere; min-width: 7rem; }

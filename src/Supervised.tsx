@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import type { MarkdownInput, SupervisedState, SupervisedLimits, SupervisedQueue, SupervisedObjective } from "../shared/supervised";
-import { defaultSupervisedLimits, reportedUsage } from "../shared/supervised";
+import { defaultSupervisedLimits, reportedUsage, strategyMetrics } from "../shared/supervised";
 import type { OpenCodeOptions } from "../shared/types";
 import "./supervised.css";
 
@@ -86,6 +86,7 @@ export function Supervised({ state, root, mode }: { state: SupervisedState; root
     fetch("/api/opencode/options", { signal: controller.signal }).then(r => r.json()).then(setOptions).catch(() => {});
     return () => controller.abort();
   }, []);
+  const metrics = strategyMetrics(state);
   const queue = state.queues.find(q => q.id === selected) ?? state.queues[0];
   const action: Action = async (path, body) => {
     setBusy(true); setError("");
@@ -102,6 +103,17 @@ export function Supervised({ state, root, mode }: { state: SupervisedState; root
       <div className="supervised-actions">{state.queues.map(q => <button className="button secondary" key={q.id} aria-pressed={queue?.id === q.id} onClick={() => setSelected(q.id)}>{q.name} · {labels[q.status]}</button>)}</div>
       {!state.queues.length && !creating && <p>Cadastre os arquivos, confira a ordem e inicie a fila.</p>}
     </div>
+    {metrics.length > 0 && <details className="panel supervised-panel">
+      <summary>Comparar estratégias por fila</summary>
+      <p>Apenas objetivos concluídos. Compare filas com tarefas semelhantes. Os tokens incluem todas as etapas.</p>
+      <div style={{ overflowX: "auto" }}><table className="strategy-table">
+        <thead><tr>{["Fila", "Planejamento", "Execução", "Auditoria", "Concluídos", "Requisitos obrigatórios validados", "Correções", "Tokens por requisito"].map(h => <th key={h}>{h}</th>)}</tr></thead>
+        <tbody>{metrics.map(({queue: q, count, validated, corrections, perRequirement}) =>
+          <tr key={q.id}><th scope="row">{q.name}</th><td>{q.plannerModel || q.reviewerModel || q.model || "Padrão"}</td>
+            <td>{q.model || "Padrão"}</td><td>{q.reviewerModel || q.model || "Padrão"}</td>
+            <td>{count}</td><td>{validated}</td><td>{corrections}</td><td>{perRequirement?.toLocaleString("pt-BR") ?? "Indisponível"}</td></tr>)}</tbody>
+      </table></div>
+    </details>}
     {queue && <Queue key={queue.id} queue={queue} objectives={state.objectives.filter(o => o.queueId === queue.id)} busy={busy} action={action} onError={setError} />}
   </section>;
 }
@@ -118,6 +130,7 @@ function Create({ root, options, busy, action, onCreated, onError }: { root: str
       if (await action("/queues", {
         requestId, name: form.get("name"), workspace: form.get("workspace"), files, commands: parseCommands(commands),
         limits, objectiveLimits, ...(form.get("model") ? { model: form.get("model") } : {}),
+        ...(form.get("plannerModel") ? { plannerModel: form.get("plannerModel") } : {}),
         ...(form.get("reviewerModel") ? { reviewerModel: form.get("reviewerModel") } : {}),
         ...(form.get("agent") ? { agent: form.get("agent") } : {}),
       })) onCreated();
@@ -128,6 +141,7 @@ function Create({ root, options, busy, action, onCreated, onError }: { root: str
       <label>Nome<input name="name" required minLength={3} maxLength={120} placeholder="Melhorias do Gateway" /></label>
       <label>Projeto<input name="workspace" required defaultValue={root} /></label>
       <label>Modelo executor<select name="model"><option value="">Padrão do OpenCode/Autopilot</option>{options?.models?.map(m => <option key={m.id} value={m.id}>{m.name} · {m.id}</option>)}</select></label>
+      <label>Modelo planejador<select name="plannerModel"><option value="">Mesmo modelo do auditor</option>{options?.models?.map(m => <option key={m.id} value={m.id}>{m.name} · {m.id}</option>)}</select></label>
       <label>Modelo auditor<select name="reviewerModel"><option value="">Mesmo modelo do executor</option>{options?.models?.map(m => <option key={m.id} value={m.id}>{m.name} · {m.id}</option>)}</select></label>
       <label>Agente executor<select name="agent"><option value="">Padrão</option>{options?.agents?.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></label>
       <Commands text={commands} setText={setCommands} />

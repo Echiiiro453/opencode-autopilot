@@ -12,7 +12,8 @@ import { Supervisor } from "../server/supervisor";
 import { SupervisedStore, digest } from "../server/supervised-store";
 import { auditSources, backupProject, contained, restoreFile, revision } from "../server/supervised-files";
 import { parseCases, decideAudit, addRequirements, parseReply, planSchema } from "../server/supervised-protocol";
-import { defaultSupervisedLimits, reportedUsage, type SupervisedQueue, type Requirement, type Evidence } from "../shared/supervised";
+import { telegramAlerts } from "../server/telegram";
+import { defaultSupervisedLimits, strategyMetrics, reportedUsage, type SupervisedQueue, type Requirement, type Evidence } from "../shared/supervised";
 import type { Adapter, SessionSnapshot } from "../server/adapter";
 import type { Task } from "../shared/types";
 import { Scheduler } from "../server/scheduler";
@@ -462,4 +463,50 @@ test("protocolo: JSON quase válido de modelo real é recuperado; lixo continua 
   assert.deepEqual(parseReply(escaped.replace("\\n", "\n"), planSchema).requirements.length, 1);
   // JSON estragado de verdade segue falhando com o erro original.
   assert.throws(() => parseReply('{"requirements":[ broke', planSchema), /JSON|Unexpected|position/i);
+});
+
+test("comando obrigatório só com SKIP bloqueia até um objetivo de revisão manual", async t => {
+  const s = await setup(t, 2, true);
+  await writeFile(join(s.workspace, "gateway.test.mjs"), "import {test} from 'node:test'; test.skip('timeout', () => {});");
+  await until(s, () => done(s).evidence.some(e => e.endedAt), 5000);
+  const evidence = done(s).evidence[0];
+  assert.equal(evidence.exitCode, 0);
+  assert.equal(evidence.valid, false);
+  assert.match(evidence.reason, /ignorados/);
+  await until(s, () => done(s).corrections > 0);
+  assert.equal(done(s, 1).status, "pending");
+});
+
+test("modelos por etapa, memória limitada, consumo por requisito e avisos após conclusão", async t => {
+  const s = await setup(t, 5);
+  s.engine.db.saveQueue({ ...s.q, plannerModel: "p/plan", model: "p/code", reviewerModel: "p/check" });
+  const alerts: string[] = [];
+  s.engine.notifyObjective = async o => { alerts.push(o.status); };
+  await until(s, () => done(s, 4).status === "completed", 300);
+  for (const {task} of s.fake.created) {
+    assert.equal(task.model, task.supervisionRole === "planning" ? "p/plan" : task.supervisionRole === "executing" ? "p/code" : "p/check");
+  }
+  const history = done(s, 4).previousReport;
+  assert.doesNotMatch(history, /# A\.md/);
+  for (const file of ["B", "C", "D"]) assert.ok(history.includes("# " + file + ".md"));
+  assert.match(history, /Timeout corrigido/);
+  assert.deepEqual(alerts, Array(5).fill("completed"));
+  const state = s.engine.db.publicState();
+  const [row] = strategyMetrics(state);
+  assert.equal(row.validated, 5);
+  assert.equal(row.perRequirement, 200);
+  state.objectives[0].runs[0].tokens = null;
+  assert.equal(strategyMetrics(state)[0].perRequirement, null);
+});
+
+test("Telegram opcional só envia posição e estado", async () => {
+  assert.equal(telegramAlerts(undefined, "42"), undefined);
+  const calls: unknown[] = [];
+  const notify = telegramAlerts("fake", "42", async (_, init) => {
+    calls.push(JSON.parse(String(init?.body)));
+    return new Response("ok");
+  })!;
+  await notify({ position: 2, status: "running" });
+  await notify({ position: 2, status: "blocked" });
+  assert.deepEqual(calls, [{ chat_id: "42", text: "Autopilot · Objetivo 2 · bloqueado" }]);
 });

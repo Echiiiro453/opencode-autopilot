@@ -21,6 +21,16 @@ const terminal = new Set(["completed", "skipped"]);
 export class Supervisor {
   readonly db: SupervisedStore;
   private working = false;
+  notifyObjective?: (objective: SupervisedObjective) => Promise<void>;
+
+  private alert(o: SupervisedObjective) {
+    const notify = this.notifyObjective;
+    if (!notify) return;
+    // Nested transactions may still roll back. Check the committed state first.
+    queueMicrotask(() => {
+      if (this.store.db.isOpen && this.db.objective(o.id).status === o.status) void notify(o);
+    });
+  }
   private testJobs = new Map<string, { controller: AbortController; promise: Promise<void> }>();
   constructor(
     readonly store: Store, readonly adapter: Adapter, readonly root: string, readonly allowAny: boolean,
@@ -119,6 +129,7 @@ export class Supervisor {
       this.db.saveQueue({ ...this.db.queue(q.id), status: "paused", reason });
       const updated = this.db.update(o.id, { status, stopRequested: null, reason });
       this.db.update(o.id, { checkpoint: this.checkpoint(updated, reason), report: objectiveReport(updated) });
+      this.alert(updated);
       this.store.event(o.id, `Supervisionado: ${reason}`, "warning");
     });
   }
@@ -177,8 +188,13 @@ export class Supervisor {
           const currentQueue = this.db.queue(q!.id);
           const current = this.db.objective(o!.id);
           if (this.store.paused || currentQueue.status === "paused" || current.status !== "pending") return;
-          const previous = this.db.state().objectives.filter(item => item.queueId === q!.id && item.position < o!.position && item.status === "completed").at(-1);
-          o = this.db.update(o!.id, { status: "running", phase: "baseline", startedAt: Date.now(), previousReport: previous?.report ?? "" });
+          const previous = this.db.state().objectives.filter(item => item.queueId === q!.id && item.position < o!.position && item.status === "completed")
+            .sort((a, b) => a.position - b.position).slice(-3);
+          const history = previous.map(item => [
+            redact(item.report.slice(0, 2400)),
+            "Notas da execução: " + redact(item.memory.slice(-1200)),
+          ].join("\n")).join("\n---\n");
+          o = this.db.update(o!.id, { status: "running", phase: "baseline", startedAt: Date.now(), previousReport: history });
           q = { ...currentQueue, status: "running", startedAt: currentQueue.startedAt ?? Date.now() };
           this.db.saveQueue(q);
         });
@@ -232,7 +248,9 @@ export class Supervisor {
       mode: "opencode", priority: 0, status: "running", sessionId: run.sessionId, promptId: run.promptId, dispatch: "sent",
       attempt: 1, maxAttempts: 0, maxCycles: 0, maxRuntimeMinutes: o.limits.maxRuntimeMinutes, idleTimeoutMinutes: 0,
       maxTokens: o.limits.maxTokens, maxCostUsd: o.limits.maxCostUsd, validationCommand: "",
-      model: run.role === "executing" ? q.model : q.reviewerModel || q.model, agent: run.role === "executing" ? q.agent : undefined,
+      model: run.role === "executing" ? q.model
+        : (run.role === "planning" && q.plannerModel) || q.reviewerModel || q.model,
+      agent: run.role === "executing" ? q.agent : undefined,
       createdAt: o.createdAt, updatedAt: o.updatedAt, startedAt: o.startedAt, lastActivityAt: null, activityKey: "",
       tokens: run.tokens ?? 0, costUsd: run.costUsd ?? 0, result: "", validationOutput: "", reason: "",
       stopRequested: o.stopRequested, autonomy: "supervised", supervisionRole: run.role,
@@ -426,6 +444,7 @@ export class Supervisor {
           const completed = this.db.update(o.id, { status: "completed", phase: "completed", reason: audit.reason });
           this.db.update(o.id, { report: objectiveReport(completed), checkpoint: this.checkpoint(completed, audit.reason) });
           this.db.release(q, completed);
+          this.alert(completed);
           this.store.event(o.id, "Supervisionado: backend aprovou todas as obrigações. Próximo arquivo liberado.");
         } else {
           const key = digest(JSON.stringify(merged.filter(r => r.status === "validated").map(r => r.id)) + JSON.stringify(
@@ -483,11 +502,12 @@ export class Supervisor {
       const latest = this.db.objective(o.id);
       const cases = parseCases(result.output, command.parser);
       const valid = result.ok && result.exitCode === 0 && !controller.signal.aborted && !latest.stopRequested
-        && after.hash === evidence.revision && cases.length > 0 && !cases.some(c => c.status === "failed");
+        && after.hash === evidence.revision && cases.some(c => c.status === "passed") && !cases.some(c => c.status === "failed");
       const completed = { ...evidence, endedAt: Date.now(), afterRevision: after.hash, exitCode: result.exitCode ?? null,
         cases, output: redact(result.output), valid,
         reason: valid ? "Comando executado pelo backend; casos individuais serão conferidos na auditoria."
-          : !cases.length ? "Nenhum caso reconhecido; saída zero não comprova teste." : "Teste falhou, foi interrompido ou a revisão mudou.",
+          : !cases.length ? "Nenhum caso reconhecido; saída zero não comprova teste." : cases.every(c => c.status === "skipped") ? "Todos os casos foram ignorados."
+          : "Teste falhou, foi interrompido ou a revisão mudou.",
       };
       this.db.update(o.id, { evidence: latest.evidence.map(e => e.id === evidence.id ? completed : e), testCursor: latest.testCursor + 1 });
     }).catch(() => {

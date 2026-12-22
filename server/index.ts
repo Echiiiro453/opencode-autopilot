@@ -2,6 +2,7 @@ import { config as loadEnv } from "dotenv";
 import { join } from "node:path";
 import { Store } from "./store";
 import { DemoAdapter, OpenCodeAdapter } from "./adapter";
+import { telegramAlerts } from "./telegram";
 import { Scheduler } from "./scheduler";
 import { createApp } from "./app";
 import { acquireInstanceLock } from "./instance-lock";
@@ -17,6 +18,12 @@ const allowAnyWorkspace = ["1", "true"].includes((process.env.AUTOPILOT_ANY_WORK
 const store = new Store(resolveFromProject(process.env.AUTOPILOT_DB || `data/autopilot-${mode}.sqlite`));
 const releaseLock = acquireInstanceLock(store.db);
 const scheduler = new Scheduler(store, mode === "demo" ? new DemoAdapter() : new OpenCodeAdapter(), mode, root, allowAnyWorkspace);
+if (mode === "opencode") {
+  scheduler.supervisor.notifyObjective = telegramAlerts(process.env.AUTOPILOT_TELEGRAM_TOKEN, process.env.AUTOPILOT_TELEGRAM_CHAT_ID);
+}
+// Keep notification credentials out of child process environments.
+delete process.env.AUTOPILOT_TELEGRAM_TOKEN;
+delete process.env.AUTOPILOT_TELEGRAM_CHAT_ID;
 const app = createApp(store, scheduler);
 const port = parsePort(process.env.PORT);
 export const server = app.listen(port, "127.0.0.1", () => {

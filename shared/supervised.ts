@@ -119,6 +119,7 @@ export interface SupervisedQueue {
   status: "paused" | "running" | "waiting";
   model?: string;
   agent?: string;
+  plannerModel?: string;
   reviewerModel?: string;
   commands: TestCommand[];
   limits: SupervisedLimits;
@@ -147,4 +148,19 @@ export function reportedUsage(objectives: readonly SupervisedObjective[]) {
     tokensAvailable: [...sessions.values()].every(s => s.tokens !== null),
     costAvailable: [...sessions.values()].every(s => s.costUsd !== null),
   };
+}
+
+export function strategyMetrics({ queues, objectives }: SupervisedState) {
+  return queues.map(q => {
+    const finished = objectives.filter(o => o.queueId === q.id && o.status === "completed");
+    const usage = reportedUsage(finished);
+    const validated = finished.reduce((sum, o) => sum + o.requirements.filter(
+      r => r.kind !== "option" && r.status === "validated").length, 0);
+    return {
+      queue: q, count: finished.length, validated,
+      corrections: finished.reduce((n, o) => n + o.corrections, 0),
+      perRequirement: validated && usage.tokensAvailable && finished.every(o => o.runs.length)
+        ? Math.round(usage.tokens / validated) : null,
+    };
+  }).filter(row => row.count);
 }

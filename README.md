@@ -227,3 +227,15 @@ Todo comando obrigatório precisa de pelo menos um caso aprovado, nenhum caso fa
 No arquivo local `.env`, defina `AUTOPILOT_TELEGRAM_TOKEN` com o token do seu bot e `AUTOPILOT_TELEGRAM_CHAT_ID` com o ID da conversa autorizada. Inicie a conversa com o bot antes de reiniciar o Autopilot. Mantenha o arquivo fora do Git. Para desativar, remova as variáveis e reinicie.
 
 No modo OpenCode, o supervisor envia a posição na fila e o estado ao concluir, pausar ou bloquear um objetivo ou registrar falha. O texto omite nomes, código e logs. A entrega é assíncrona, sem reenvio automático. Se o Telegram falhar, a fila continua e o servidor registra um aviso.
+
+### Revisão rigorosa para objetivos longos
+
+Em **Supervisionado → Nova fila supervisionada**, confira a opção **Revisão rigorosa**. Ela vem marcada nas novas filas do painel. Filas anteriores mantêm o fluxo original. Na API, inclua `"rigorous": true` ao criar a fila para ativá-la.
+
+1. O planejador e o modelo auditor extraem requisitos em sessões separadas. O segundo recebe o objetivo sem o plano anterior. O backend une os requisitos e remove duplicatas exatas. A conferência de cobertura procura pedidos esquecidos.
+2. Cada requisito obrigatório ou restrição vira uma microtarefa, com sessão própria no mesmo projeto. A entrega da executora não valida o item. O painel mostra o ID atual e quantos itens restam na rodada.
+3. Os comandos cadastrados rodam após a rodada. A auditoria técnica procura contraexemplos, testes fracos e implementações parciais.
+4. Após parecer técnico favorável, uma sessão limpa recebe o original, critérios sem vereditos, código e evidências da revisão. O supervisor omite a memória, o relatório da executora e os pareceres anteriores.
+5. Um veto devolve as pendências para correção e repete os testes e as auditorias. Mudanças de código entre pareceres invalidam a aprovação anterior. Só as duas aprovações na mesma revisão liberam o próximo arquivo automaticamente.
+
+As sessões podem usar o mesmo modelo. Interpretações equivalentes com redações diferentes podem gerar trabalho repetido. Ajuste os limites da fila e do objetivo antes de iniciar. Para exigir testes sintéticos, detalhe os cenários no Markdown e cadastre o comando e o formato de saída na fila. A revisão por IA ainda pode deixar passar omissões.

@@ -1,4 +1,4 @@
-export type ObjectivePhase = "queued" | "baseline" | "planning" | "coverage" | "executing" | "testing" | "auditing" | "completed";
+export type ObjectivePhase = "queued" | "baseline" | "planning" | "secondPlan" | "blind" | "coverage" | "executing" | "testing" | "auditing" | "completed";
 export type ObjectiveStatus = "pending" | "running" | "paused" | "blocked" | "failed" | "cancelled" | "skipped" | "completed";
 export interface SupervisedLimits {
   maxRuntimeMinutes: number;
@@ -54,12 +54,12 @@ export interface Audit {
   revision: string;
   omissions: string[];
   verdicts: Verdict[];
-  decision: "completed" | "correct" | "paused" | "invalid";
+  decision: "technical" | "completed" | "correct" | "paused" | "invalid";
   reason: string;
 }
 export interface SupervisedRun {
   id: string;
-  role: "planning" | "coverage" | "executing" | "auditing";
+  role: "planning" | "secondPlan" | "blind" | "coverage" | "executing" | "auditing";
   sessionId: string;
   promptId: string;
   prompt: string;
@@ -105,6 +105,7 @@ export interface SupervisedObjective {
   progressKey: string;
   reason: string;
   memory: string;
+  microtasks?: string[];
   previousReport: string;
   report: string;
   limits: SupervisedLimits;
@@ -119,6 +120,7 @@ export interface SupervisedQueue {
   status: "paused" | "running" | "waiting";
   model?: string;
   agent?: string;
+  rigorous?: boolean;
   plannerModel?: string;
   reviewerModel?: string;
   commands: TestCommand[];

@@ -14,6 +14,10 @@ import { HttpError } from "./errors";
 import { projectRoot } from "./config";
 import { resolveWorkspace } from "./workspace";
 
+function pendingTasks(q: SupervisedQueue, requirements: SupervisedObjective["requirements"]) {
+  return q.rigorous ? requirements.filter(r => r.kind !== "option" && r.status !== "validated").map(r => r.id) : undefined;
+}
+
 type Runner = (command: string, workspace: string, signal: AbortSignal) => Promise<ValidationResult>;
 const terminal = new Set(["completed", "skipped"]);
 
@@ -86,6 +90,9 @@ export class Supervisor {
       if (["completed", "skipped", "cancelled"].includes(o.status)) throw new HttpError(409, "Cadastre uma nova execução para este objetivo encerrado.");
       if (this.db.state().objectives.some(other => other.queueId === o.queueId && other.position < o.position && !terminal.has(other.status))) {
         throw new HttpError(409, "Resolva os objetivos anteriores primeiro.");
+      }
+      if (action === "audit" && q.rigorous && !["testing", "auditing", "blind"].includes(o.phase)) {
+        throw new HttpError(409, "Conclua o planejamento e as microtarefas antes de revalidar.");
       }
       const run = o.runs.at(-1);
       if ((o.limits.maxNoProgress > 0 && o.noProgress >= o.limits.maxNoProgress)
@@ -220,7 +227,7 @@ export class Supervisor {
         await this.test(q, o);
         return true;
       }
-      if (!["planning", "coverage", "executing", "auditing"].includes(o.phase)) return true;
+      if (!["planning", "secondPlan", "blind", "coverage", "executing", "auditing"].includes(o.phase)) return true;
       let run = o.runs.at(-1);
       if (!run || run.dispatch === "done" || run.role !== o.phase) {
         await this.prepare(q, o);
@@ -264,7 +271,7 @@ export class Supervisor {
     if (!this.adapter.sendText) throw new Error("Adaptador sem envio explícito de mensagens supervisionadas.");
     const role = o.phase as SupervisedRun["role"];
     let sources: unknown;
-    if (role === "auditing") {
+    if (role === "auditing" || role === "blind") {
       const current = revision(q.workspace);
       if (current.hash !== o.revision) {
         this.db.update(o.id, { phase: "testing", testCursor: 0, reason: "Código mudou; repetindo validação obrigatória.", evidence: o.evidence.map(e => ({ ...e, valid: false })) });
@@ -277,9 +284,10 @@ export class Supervisor {
         const raw = readFileSync(contained(this.artifactRoot, `${o.id}/original/files/${path}`));
         if (!raw.includes(0) && raw.length < 200_000) before[path] = redact(raw.toString("utf8"));
       }
-      sources = { revision: current.hash, ...captured, originalChangedFiles: before, evidence: o.evidence, executorReport: o.memory };
+      sources = { revision: current.hash, ...captured, originalChangedFiles: before, evidence: o.evidence.filter(e => e.revision === current.hash),
+        ...(role === "blind" ? {} : { executorReport: o.memory }) };
     }
-    const previous = role === "executing" && !o.replaceExecutor ? o.runs.filter(r => r.role === "executing").at(-1) : undefined;
+    const previous = role === "executing" && !q.rigorous && !o.replaceExecutor ? o.runs.filter(r => r.role === "executing").at(-1) : undefined;
     const run: SupervisedRun = {
       id: randomUUID(), role, sessionId: previous?.sessionId ?? `ses_${randomUUID().replaceAll("-", "")}`,
       promptId: `msg_${randomUUID().replaceAll("-", "")}`, prompt: protocolPrompt(role, q, o, sources),
@@ -400,14 +408,23 @@ export class Supervisor {
         this.noProgress(q, o, "Executora encerrou sem solicitar auditoria. Restaurando objetivo e pendências.");
         return;
       }
+      if (q.rigorous && o.microtasks?.length) {
+        const remaining = o.microtasks.slice(1);
+        this.db.update(o.id, { microtasks: remaining, reason: `${o.microtasks[0]} entregue para revisão. Restam ${remaining.length} microtarefas.` });
+        if (remaining.length) return;
+      }
       this.db.update(o.id, { phase: "testing", testCursor: 0, reason: "Executora solicitou auditoria; validando evidências reais." });
       return;
     }
     try {
-      if (run.role === "planning") {
+      if (run.role === "planning" || run.role === "secondPlan") {
         const plan = parseReply(result, planSchema);
         if (plan.ambiguity) { this.pause(q, o, plan.ambiguity, "blocked"); return; }
         const requirements = addRequirements(o, plan.requirements, q);
+        if (q.rigorous && run.role === "planning") {
+          this.db.update(o.id, { requirements, phase: "secondPlan", reason: "Primeiro plano salvo. Extraindo segundo plano sem acesso ao primeiro." });
+          return;
+        }
         this.db.update(o.id, { requirements, phase: "coverage", reason: "Checklist extraído; segunda leitura independente." });
         return;
       }
@@ -419,13 +436,20 @@ export class Supervisor {
           const requirements = addRequirements(o, review.omissions, q);
           this.db.update(o.id, { requirements, reason: "Omissões recuperadas; conferindo cobertura novamente." });
           this.noProgress(q, this.db.objective(o.id), "Conferência de cobertura encontrou omissões.");
-        } else this.db.update(o.id, { phase: "executing", noProgress: 0, reason: "Cobertura conferida. Executando pendências." });
+        } else this.db.update(o.id, { phase: "executing", microtasks: pendingTasks(q, o.requirements), noProgress: 0, reason: "Cobertura conferida. Executando pendências." });
         return;
       }
       const current = revision(q.workspace);
       if (current.hash !== o.revision) {
         this.db.update(o.id, { phase: "testing", testCursor: 0, evidence: o.evidence.map(e => ({ ...e, valid: false })), reason: "Código mudou durante auditoria; parecer descartado." });
         return;
+      }
+      if (run.role === "blind") {
+        const technical = o.audits.findLast(a => a.decision !== "invalid");
+        if (technical?.decision !== "technical" || technical.revision !== current.hash || technical.sessionId === run.sessionId) {
+          this.db.update(o.id, { phase: "auditing", reason: "Falta aprovação técnica independente para esta revisão." });
+          return;
+        }
       }
       const captured = auditSources(q.workspace, current, o.baseline);
       const { audit, requirements } = decideAudit(o, review, current, captured.sources, run.sessionId);
@@ -439,6 +463,12 @@ export class Supervisor {
       this.store.transaction(() => {
         const latest = this.db.objective(o.id);
         if (!this.canCall(q, latest)) return;
+        if (q.rigorous && run.role === "auditing" && audit.decision === "completed") {
+          audit.decision = "technical";
+          audit.reason = "Parecer técnico favorável. Aguardando revisão às cegas.";
+          this.db.update(o.id, { phase: "blind", audits: [...latest.audits, audit], reason: audit.reason });
+          return;
+        }
         const updated = this.db.update(o.id, { requirements: merged, audits: [...latest.audits, audit], reason: audit.reason });
         if (audit.decision === "completed") {
           const completed = this.db.update(o.id, { status: "completed", phase: "completed", reason: audit.reason });
@@ -451,7 +481,7 @@ export class Supervisor {
             updated.evidence.filter(e => e.valid).map(e => [e.commandId, e.cases.filter(c => c.status === "passed").map(c => c.name)])));
           const noProgress = key === updated.progressKey ? updated.noProgress + 1 : 0;
           const corrections = updated.corrections + 1;
-          const corrected = this.db.update(o.id, { progressKey: key, noProgress, corrections, phase: "executing" });
+          const corrected = this.db.update(o.id, { progressKey: key, noProgress, corrections, phase: "executing", microtasks: pendingTasks(q, merged) });
           if ((corrected.limits.maxCorrections > 0 && corrections > corrected.limits.maxCorrections)
             || (corrected.limits.maxNoProgress > 0 && noProgress >= corrected.limits.maxNoProgress)) {
             this.pause(q, corrected, "Limite de correções/ausência de progresso atingido. Pendências e relatório preservados.");

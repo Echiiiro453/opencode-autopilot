@@ -17,7 +17,7 @@ export interface TaskInstruction {
 
 export interface Task {
   /** Internal transport projection used by the supervised engine, not a classic task setting. */
-  supervisionRole?: "planning" | "coverage" | "executing" | "auditing";
+  supervisionRole?: "planning" | "secondPlan" | "blind" | "coverage" | "executing" | "auditing";
   id: string;
   title: string;
   objective: string;

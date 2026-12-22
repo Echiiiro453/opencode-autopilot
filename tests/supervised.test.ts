@@ -417,12 +417,13 @@ test("supervisionado: API idempotente, múltiplos arquivos, reorder, nova execu�
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
   try {
-    const input = { requestId: randomUUID(), name: "Fila HTTP", workspace: s.workspace,
+    const input = { requestId: randomUUID(), rigorous: true, name: "Fila HTTP", workspace: s.workspace,
       files: ["one.md", "two.md"].map(path => ({ path, content })) };
     const one = await post("/queues", input), two = await post("/queues", input);
     assert.equal(one.status, 201); assert.equal(two.status, 201);
     const first = await one.json(), second = await two.json();
     assert.equal(first.queue.id, second.queue.id);
+    assert.equal(first.queue.rigorous, true);
     assert.equal((await post("/queues", { ...input, name: "Mudou" })).status, 409);
     const pending = first.objectives.map((o: { id: string }) => o.id).reverse();
     assert.equal((await post(`/queues/${first.queue.id}/reorder`, { ids: pending })).status, 200);
@@ -509,4 +510,51 @@ test("Telegram opcional só envia posição e estado", async () => {
   await notify({ position: 2, status: "running" });
   await notify({ position: 2, status: "blocked" });
   assert.deepEqual(calls, [{ chat_id: "42", text: "Autopilot · Objetivo 2 · bloqueado" }]);
+});
+
+test("rigoroso: planos independentes, microtarefas isoladas e veto cego com correção direcionada", async t => {
+  const s = await setup(t, 2);
+  s.engine.db.saveQueue({ ...s.q, rigorous: true });
+  const reply = s.fake.reply;
+  let reject = true;
+  s.fake.reply = (task, text) => {
+    if (task.supervisionRole === "secondPlan") {
+      return JSON.stringify({ requirements: [proposal, { ...proposal, source: "Rode também os testes de regressão", acceptance: "Regressão revisada" }], ambiguity: "" });
+    }
+    if (task.supervisionRole === "executing") return "MARCA_EXECUTORA\nAUTOPILOT_AUDIT";
+    const result = reply(task, text);
+    if (task.supervisionRole === "auditing") return result.replaceAll("Contrato verificado no arquivo.", "MARCA_TECNICA");
+    if (task.supervisionRole !== "blind" || !reject) return result;
+    reject = false;
+    const review = JSON.parse(result);
+    review.verdicts[1].approved = false;
+    return JSON.stringify(review);
+  };
+  await until(s, () => done(s).corrections === 1);
+  assert.equal(done(s, 1).status, "pending");
+  assert.deepEqual(done(s).microtasks, ["R002"]);
+  await until(s, () => done(s).status === "completed");
+  const prompts = s.fake.prompts;
+  assert.doesNotMatch(prompts.find(p => p.task.supervisionRole === "secondPlan")!.text, /Timeout segue o contrato|R001/);
+  const blind = prompts.filter(p => p.task.supervisionRole === "blind");
+  assert.equal(blind.length, 2);
+  for (const p of blind) assert.doesNotMatch(p.text, /MARCA_EXECUTORA|MARCA_TECNICA|Histórico da fila|Última decisão|Parecer técnico favorável/);
+  const batch = prompts.filter(p => p.task.supervisionRole === "executing");
+  assert.deepEqual(batch.map(p => p.text.match(/Microtarefa exclusiva: (R\d+)/)?.[1]), ["R001", "R002", "R002"]);
+  assert.equal(new Set(prompts.map(p => p.task.sessionId)).size, prompts.length);
+  assert.deepEqual(done(s).audits.map(a => a.decision), ["technical", "correct", "technical", "completed"]);
+});
+
+test("rigoroso: mudança na revisão entre auditorias força nova auditoria técnica", async t => {
+  const s = await setup(t);
+  s.engine.db.saveQueue({ ...s.q, rigorous: true });
+  const reply = s.fake.reply;
+  s.fake.reply = (task, text) => task.supervisionRole === "secondPlan"
+    ? JSON.stringify({requirements: [proposal], ambiguity: ""}) : reply(task, text);
+  await until(s, () => done(s).phase === "blind");
+  await writeFile(join(s.workspace, "extra.js"), "export const changed = true;");
+  await until(s, () => done(s).status === "completed");
+  assert.deepEqual(done(s).audits.map(a => a.decision), ["technical", "technical", "completed"]);
+  assert.notEqual(done(s).audits[0].revision, done(s).audits[1].revision);
+  assert.equal(done(s).audits[1].revision, done(s).audits[2].revision);
 });

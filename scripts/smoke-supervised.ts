@@ -19,7 +19,7 @@ const parent = join(projectRoot, "data", "supervised-smoke");
 await mkdir(parent, { recursive: true });
 const root = await mkdtemp(join(parent, "run-"));
 const adapter = new OpenCodeAdapter();
-const objective = `No projeto descartável, corrija gateway.mjs para que gateway("timeout") lance Error("TIMEOUT") e gateway("ok") retorne "OK". Preserve o teste de regressão e acrescente em gateway.test.mjs um teste sintético chamado exatamente "timeout sintetico", verificando assert.throws com a mensagem TIMEOUT. Execute os testes. Não altere outros arquivos nem asserções existentes.`;
+const objective = `No projeto descartável, corrija gateway.mjs para que gateway("timeout") lance Error("TIMEOUT") e gateway("ok") retorne "OK". Preserve o teste de regressão existente chamado exatamente "regressao sucesso" e acrescente em gateway.test.mjs um teste sintético chamado exatamente "timeout sintetico", verificando assert.throws com a mensagem TIMEOUT. Execute os testes. Não altere outros arquivos nem asserções existentes.`;
 const initial = {
   "gateway.mjs": 'export function gateway(value) { return "OK"; }\n',
   "gateway.test.mjs": 'import {test} from "node:test";\nimport assert from "node:assert/strict";\nimport {gateway} from "./gateway.mjs";\ntest("regressao sucesso",()=>assert.equal(gateway("ok"),"OK"));\n',

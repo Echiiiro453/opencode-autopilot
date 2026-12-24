@@ -3,7 +3,9 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import type { ServerResponse } from "node:http";
-import { verifierSummary, type Snapshot } from "../shared/types";
+import { verifierSummary, type Snapshot, type Task } from "../shared/types";
+import { caseSummary, commandSummary, excerpt, redact } from "./supervised-files";
+import { reportedUsage } from "../shared/supervised";
 import type { Store } from "./store";
 import type { Scheduler } from "./scheduler";
 import { resolveWorkspace } from "./workspace";
@@ -12,12 +14,17 @@ import { emptySessionDetail } from "./opencode-public";
 import { projectRoot } from "./config";
 import { parseSessionExport, SESSION_EXPORT_MAX_BYTES } from "../shared/session-export";
 import { supervisedRoutes } from "./supervised-routes";
+import { evidenceExclusions } from "./etapas-evidence";
 import { agentId, checkDelegation, modelId, parallelism, selectionEditSchema, subagentModels, subagents } from "./selection";
 
 const optionalSelection = (value: unknown) =>
   typeof value === "string" && !value.trim() ? undefined : value;
 
 const taskSchema = z.object({
+  evidenceExclusions,
+  maxEvidenceCollections: z.number().int().min(0).max(1000).optional(),
+  maxInvalidReviews: z.number().int().min(0).max(1000).optional(),
+  maxTransportErrors: z.number().int().min(0).max(1000).optional(),
   title: z.string().trim().min(3).max(120),
   dependsOnTaskId: z.string().uuid().optional(),
   // Optional when instructionsMarkdown (.md) carries the instructions.
@@ -103,6 +110,9 @@ const permissionReplySchema = z.object({
 const limitsEditSchema = z.object({
   maxAttempts: z.number().int().min(0).max(10),
   maxCycles: z.number().int().min(0).max(1000),
+  maxEvidenceCollections: z.number().int().min(0).max(1000).optional(),
+  maxInvalidReviews: z.number().int().min(0).max(1000).optional(),
+  maxTransportErrors: z.number().int().min(0).max(1000).optional(),
   maxRuntimeMinutes: z.number().min(0).max(1440),
   idleTimeoutMinutes: z.number().min(0).max(60),
   maxTokens: z.union([z.literal(0), z.number().int().min(100).max(10_000_000)]),
@@ -347,31 +357,46 @@ export function createApp(store: Store, scheduler: Scheduler) {
   });
   app.get("/api/tasks/:id/report", (req, res) => {
     const task = store.get(req.params.id);
+    const history = store.reportEntries(task.id);
+    const attempts = store.db.prepare("SELECT data FROM attempts WHERE task_id=? ORDER BY attempt").all(task.id)
+      .map(row => JSON.parse(String(row.data)) as Task).concat(task);
+    const usage = reportedUsage([], attempts);
+    const role = (key: "verifier" | "executor", available: boolean) => `${key}: ` + (available
+      ? `${usage.byRole[key].tokens} tokens · US$ ${usage.byRole[key].costUsd.toFixed(4)} reportados` : "indisponível");
     const report = [
-      `# ${task.title}`, `Modo: ${task.mode} | Estado: ${task.status}`,
+      `# ${excerpt(task.title)}`, `Modo: ${task.mode} | Estado: ${task.status}`,
       `Projeto: ${task.workspace}`, `Sessão: ${task.sessionId ?? "não iniciada"}`,
       ...(task.dependsOnTaskId ? [`Etapa anterior: ${task.dependsOnTaskId}`] : []),
       `Orquestrador: modelo ${task.model ?? "padrão configurado do Autopilot/OpenCode"} | agente ${task.agent ?? "padrão"}`,
       `Subagentes: ${task.subagents?.length ? task.subagents.join(", ") : "nenhum selecionado"} | Paralelismo máximo: ${task.maxParallelSubagents ?? 3}`,
       ...(task.subagentModels?.length ? [`Modelos dos subagentes: ${task.subagentModels.map(item => `${item.agent}: ${item.model}`).join(", ")}`] : []),
       `Modelo verificador: ${task.verifierModel ?? "não configurado"}`,
-      `Verificador: ${verifierSummary(task)}`,
+      `Verificador: ${excerpt(verifierSummary(task))}`,
       `Tentativa: ${task.attempt}/${task.maxAttempts || "ilimitado"} | Autonomia: ${task.autonomy ?? "full"} | Ciclos autônomos: ${task.cycles ?? 0}/${(task.maxCycles ?? task.maxAttempts) || "ilimitado"}`,
       `Limites da tarefa: ${task.maxRuntimeMinutes === 0 ? "tempo ilimitado" : `${task.maxRuntimeMinutes} min por janela de execução`}, ${task.maxTokens === 0 ? "sem teto de tokens" : `${task.maxTokens} tokens`} e ${task.maxCostUsd === 0 ? "custo ilimitado" : `US$ ${task.maxCostUsd}`} acumulados entre tentativas.`,
-      `Tokens reportados: ${(task.spentTokens ?? 0) + task.tokens} | Custo reportado: US$ ${((task.spentCostUsd ?? 0) + task.costUsd).toFixed(4)}`,
-      "## Objetivo", task.objective,
-      ...(task.initialResult ? ["## Resultado da etapa inicial", task.initialResult, task.initialValidationOutput || ""] : []),
+      `Tokens reportados: ${usage.tokens} | Custo reportado: US$ ${usage.costUsd.toFixed(4)}`,
+      role("executor", attempts.some(t => !!t.sessionId || !!t.tokens || !!t.costUsd)),
+      role("verifier", attempts.some(t => !!t.verifierUsage)), "Estimativas de reserva não são consumo reportado.",
+      "## Objetivo", excerpt(task.objective),
+      ...(task.initialResult ? ["## Resultado da etapa inicial", excerpt(task.initialResult)] : []),
       ...(task.instructionsQueue ?? []).flatMap((item, index) => [
         `## Instruções adicionais ${index + 1} (${item.status})${item.fileName ? ` — ${item.fileName}` : ""}`,
-        item.text, item.result || "", item.validationOutput || "",
+        excerpt(item.text, 120), excerpt(item.result || ""),
       ]),
-      ...(task.previousTaskContext ? ["## Resultado da etapa anterior", task.previousTaskContext] : []),
-      ...(task.instructionsMarkdown ? [`## Instruções (.md${task.instructionsFileName ? `: ${task.instructionsFileName}` : ""})`, task.instructionsMarkdown] : []),
-      ...(task.sessionContext ? [`## Sessão anterior exportada do OpenCode${task.sessionExportFileName ? ` (${task.sessionExportFileName})` : ""}`, task.sessionContext] : []),
-      "## Resultado", task.result || "Sem resultado.",
-      "## Validação", task.validationCommand ? `Comando configurado: ${task.validationCommand}` : "Nenhum comando configurado.",
-      task.validationOutput || "Não executada.", "## Observação", task.reason || "Nenhuma.",
-    ].join("\n\n");
+      ...(task.instructionsMarkdown ? [`## Instruções (.md${task.instructionsFileName ? `: ${task.instructionsFileName}` : ""})`, excerpt(task.instructionsMarkdown, 120)] : []),
+      ...(task.sessionContext ? [`## Sessão anterior exportada do OpenCode${task.sessionExportFileName ? ` (${task.sessionExportFileName})` : ""}`] : []),
+      "## Resultado", excerpt(task.result) || "Sem resultado.",
+      "## Validação", task.validationCommand ? `Comando configurado: ${commandSummary(task.validationCommand)}` : "Nenhum comando configurado.",
+      ...(!history.some(h => h.kind === "validation") ? [task.validationOutput ? "Histórico detalhado indisponível." : "Não executada."] : []),
+      "## Histórico", `Reparos: ${history.filter(h => h.kind === "repair").length} · Coletas de testes: ${history.filter(h => h.kind === "validation").length}`,
+      ...history.map(h => {
+        const prefix = `${new Date(h.at).toISOString()} · tentativa ${h.attempt}`;
+        if (h.kind === "validation") return `${prefix} · Executado: ${commandSummary(h.command)} · saída ${h.result.exitCode ?? "indisponível"}\n${caseSummary(h.result.cases, h.result.casesTruncated)}`;
+        if (h.kind === "verification") return `${prefix} · Verificador: ${h.verdict} · revisão ${h.revision ?? "indisponível"} · material pendente: ${h.pending ?? "indisponível"} · ${excerpt(h.reason)}`;
+        return `${prefix} · ${h.kind === "pause" ? "Pausa" : "Reparo"}: ${excerpt(h.reason)}`;
+      }),
+      ...(task.reason ? ["## Observação", excerpt(task.reason)] : []),
+    ].map(redact).join("\n\n");
     res.setHeader("Content-Disposition", `attachment; filename="autopilot-${task.id}.md"`);
     res.type("text/markdown").send(report);
   });

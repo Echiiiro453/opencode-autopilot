@@ -1,12 +1,15 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync, copyFileSync } from "node:fs";
+import { closeSync, openSync, readSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { ProjectRevision, SupervisedObjective, SupervisedQueue } from "../shared/supervised";
+import { reportedUsage, type TestCase } from "../shared/supervised";
 import { digest } from "./supervised-store";
 import { HttpError } from "./errors";
 
 const omitted = new Set([".git", ".autopilot", "node_modules", ".venv", "venv", "__pycache__", ".cache", "coverage", "dist", "build", ".next"]);
-const sensitive = (path: string) => /(^|\/)(\.env($|\.)|.*\.(pem|key|p12|pfx)$|credentials|secrets?)(\/|$)/i.test(path);
+export const sensitive = (path: string) =>
+  /(^|\/)(?:(?:\.env|credentials|secrets?)(?:\.[^/]*)?|[^/]*\.(?:pem|key|p12|pfx))(?:\/|$)/i.test(path.replaceAll("\\", "/"));
 export function relativePath(value: string): string {
   const path = value.replaceAll("\\", "/");
   if (!path || isAbsolute(path) || /[:\x00-\x1f]/.test(path) || path.split("/").some(p => !p || p === "." || p === ".." || /[. ]$/.test(p))) {
@@ -27,15 +30,33 @@ export function contained(root: string, path: string): string {
   if (!resolved.startsWith(resolve(root) + sep)) throw new Error("Caminho fora do projeto.");
   return resolved;
 }
+export function* redactions(text: string) {
+  const pattern = /(Bearer\s+)[^\s"'<>]+|((?:api[_-]?key|token|password|secret|authorization)\s*["']?\s*[:=]\s*["']?(?:Bearer\s+)?)[^\s"',;]+|(\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b)|([A-Z]:\\Users\\|\/(?:home|Users)\/)[^\\/\s]+/gi;
+  for (const m of text.matchAll(pattern)) {
+    const [match, bearer, key, email, user] = m;
+    const prefix = bearer || key || user || "";
+    yield { start: m.index + prefix.length, end: m.index + match.length,
+      value: email ? "[EMAIL]" : user ? "[USER]" : "[REDACTED]" };
+  }
+}
 export function redact(text: string): string {
-  return text.replace(/(Bearer\s+)[^\s"'<>]+/gi, "$1[REDACTED]")
-    .replace(/((?:api[_-]?key|token|password|secret|authorization)\s*["']?\s*[:=]\s*["']?)[^\s"',;]+/gi, "$1[REDACTED]")
-    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[EMAIL]")
-    .replace(/([A-Z]:\\Users\\|\/(?:home|Users)\/)[^\\/\s]+/g, "$1[USER]");
+  let from = 0, result = "";
+  for (const r of redactions(text)) {
+    result += text.slice(from, r.start) + r.value;
+    from = r.end;
+  }
+  return result + text.slice(from);
+}
+export function excerpt(text: string, limit = 240) {
+  const safe = redact(text).replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`]*`/g, "[trecho]")
+    .replace(/--(token|password|secret|api-key)\s+\S+/gi, "--$1 [REDACTED]")
+    .replace(/[<>]/g, "").replace(/\s+/g, " ").trim();
+  return safe.length > limit ? safe.slice(0, limit) + "…" : safe;
 }
 export function revision(workspace: string): ProjectRevision {
-  const files: ProjectRevision["files"] = {};
-  let bytes = 0;
+  const files: ProjectRevision["files"] = Object.create(null);
+  const buffer = Buffer.allocUnsafe(65_536);
+  let bytes = 0, count = 0;
   const walk = (dir: string, prefix: string) => {
     for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       if (omitted.has(entry.name)) continue;
@@ -45,8 +66,21 @@ export function revision(workspace: string): ProjectRevision {
       else if (entry.isFile()) {
         const stat = lstatSync(join(dir, entry.name));
         bytes += stat.size;
-        if (bytes > 256 * 1024 * 1024 || Object.keys(files).length >= 20_000) throw new Error("Inventário excede 256 MB/20.000 arquivos. Use uma cópia isolada menor.");
-        files[path] = { hash: digest(readFileSync(join(dir, entry.name))), size: stat.size };
+        if (bytes > 256 * 1024 * 1024 || ++count > 20_000) throw new Error("Inventário excede 256 MB/20.000 arquivos. Use uma cópia isolada menor.");
+        const hash = createHash("sha256");
+        const fd = openSync(join(dir, entry.name), "r");
+        try {
+          let size = 0;
+          for (;;) {
+            const n = readSync(fd, buffer, 0, buffer.length, null);
+            if (!n) break;
+            size += n;
+            if (size > stat.size) throw new Error("Arquivo cresceu durante o inventário.");
+            hash.update(buffer.subarray(0, n));
+          }
+          if (size !== stat.size) throw new Error("Arquivo mudou durante o inventário.");
+          files[path] = { hash: hash.digest("hex"), size };
+        } finally { closeSync(fd); }
       }
     }
   };
@@ -72,22 +106,25 @@ export function backupProject(workspace: string, root: string, objective: Superv
   writeFileSync(join(base, "manifest.json"), JSON.stringify(baseline), { mode: 0o600, flag: "wx" });
   return baseline;
 }
+/** @deprecated legacy bounded sample; production must use etapas-evidence. */
 export function auditSources(workspace: string, current: ProjectRevision, baseline?: ProjectRevision) {
-  const sources: Record<string, string> = {};
+  const sources: Record<string, string> = Object.create(null);
+  const skipped: string[] = [];
   let length = 0;
-  for (const [path, info] of Object.entries(current.files)) {
-    if (sensitive(path)) continue;
-    // Include all human-readable source/config/docs, including unchanged tests.
+  // Legacy bounded sample, end of the inventory first. Never a proof of coverage.
+  for (const [path, info] of Object.entries(current.files).reverse()) {
+    if (sensitive(path)) { skipped.push(path); continue; }
+    if (info.size > 1_000_000 - length) { skipped.push(path); continue; }
     const raw = readFileSync(contained(workspace, path));
-    if (raw.includes(0)) continue;
-    const text = raw.toString("utf8");
+    if (raw.includes(0)) { skipped.push(path); continue; }
+    const text = redact(raw.toString("utf8"));
     length += text.length;
     if (length > 1_000_000) throw new Error("Código para auditoria excede 1.000.000 de caracteres. Use um projeto de teste/cópia de escopo menor.");
-    sources[path] = redact(text);
+    sources[path] = text;
     if (digest(raw) !== info.hash) throw new Error("Código mudou durante a captura para auditoria.");
   }
-  const removed = Object.keys(baseline?.files ?? {}).filter(path => !current.files[path]);
-  return { sources, removed };
+  const removed = Object.keys(baseline?.files ?? {}).filter(path => !sensitive(path) && !Object.hasOwn(current.files, path));
+  return { sources, removed, skipped };
 }
 function atomicWrite(root: string, path: string, text: string) {
   const target = contained(root, path);
@@ -96,18 +133,53 @@ function atomicWrite(root: string, path: string, text: string) {
   writeFileSync(temporary, text, { mode: 0o600 });
   renameSync(temporary, target);
 }
-export function objectiveReport(o: SupervisedObjective) {
+export function commandSummary(command: string) {
+  return excerpt(command.replace(/(\s(?:-e|-c|--eval|-command|-encodedcommand)\s+)[\s\S]+/i, "$1[conteúdo omitido]"), 2000);
+}
+export function caseSummary(cases?: TestCase[], truncated?: boolean) {
+  return [cases?.length ? cases.map(c => `- ${c.status}: ${excerpt(c.name)}`).join("\n") : "Casos indisponíveis",
+    ...(truncated ? ["Lista parcial; faltam casos."] : [])].join("\n");
+}
+export function consumptionLine(role: string, usage: ReturnType<typeof reportedUsage>, present: boolean) {
+  const value = (v: number, available: boolean) => !present ? "indisponível" :
+    `${v} reportados${available ? "" : " (parcial; total indisponível)"}`;
+  return `${role}: tokens ${value(usage.tokens, usage.tokensAvailable)} · US$ ${value(usage.costUsd, usage.costAvailable)}`;
+}
+export function objectiveReport(o: SupervisedObjective, reservations: readonly import("../shared/etapas").StageReservation[] = []) {
+  const roles = [...new Set(o.runs.map(r => r.role))];
+  const pauses = o.pauseHistory ?? (["blocked", "paused", "failed"].includes(o.status) ? [{ at: o.updatedAt, reason: o.reason }] : []);
   return [
-    `# ${o.sourcePath}`, `Objetivo: ${o.id} | Estado: ${o.status} | Etapa: ${o.phase}`,
-    `Hash original: ${o.contentHash}`, `Decisão: ${o.reason}`,
+    `# ${excerpt(o.sourcePath)}`, `Objetivo: ${o.id} | Estado: ${o.status} | Etapa: ${o.phase}`,
+    `Hash original: ${o.contentHash}`, `Decisão: ${excerpt(o.reason)}`,
+    `Versão do plano: ${o.planVersion ?? "indisponível"} · Revisão: ${o.revision ?? "indisponível"}`,
     `Correções: ${o.corrections} | Sem progresso: ${o.noProgress}`,
-    "## Requisitos", ...o.requirements.map(r => `- [${r.status === "validated" ? "x" : " "}] ${r.id} (${r.kind}) ${r.acceptance}\n  Origem: ${r.source}\n  Evidências: ${r.evidenceIds.join(", ") || "pendentes"}`),
+    "## Pausas", ...pauses.map(p => `${new Date(p.at).toISOString()} · ${excerpt(p.reason)}`),
+    ...(o.missingTest ? [`Configuração ausente: ${excerpt(o.missingTest.commandId ?? "comando e casos nomeados")}`] : []),
+    ...(o.stages ?? []).flatMap((s, i) => [
+      `## ${excerpt(s.id)} · ${excerpt(o.plan?.graph.stages[i]?.title ?? "")} · ${s.status}`,
+      `Revisão: ${s.revision ?? "indisponível"} · Depende de: ${s.dependsOn.join(", ") || "—"}`,
+      `Execuções: ${s.counters.executions} · Reparos: ${s.counters.corrections} · Coletas: ${s.counters.evidenceCollections} · Pareceres inválidos: ${s.counters.invalidReviews}`,
+      ...(o.plan?.requirements ?? []).filter(r => r.stageId === s.id).map(r =>
+        `- ${r.id} (linha ${r.position.startLine}, ${r.kind}): ${excerpt(r.acceptance)} · ${o.requirements.find(t => t.id === r.id)?.status}`),
+      ...s.pauses?.map(p => `Pausa ${new Date(p.at).toISOString()}: ${excerpt(p.reason)}`) ?? [],
+      ...(s.history ?? [s.lastTransition]).map(h => `${new Date(h.at).toISOString()} · ${h.from} → ${h.to}: ${excerpt(h.reason)}`),
+      ...s.votes.map(v => `${new Date(v.at).toISOString()} · ${v.role}: ${v.verdict} · ${v.revision} · ${excerpt(v.justification)}`),
+      ...s.pending?.map(item => `Pendência: ${excerpt(item)}`) ?? [],
+      ...(o.plan?.graph.stages[i]?.commands ?? []).filter(id => !o.evidence.some(e => e.commandId === id && s.evidenceIds?.includes(e.id) && e.endedAt))
+        .map(id => `Prova ausente: ${id}`),
+    ]),
+    "## Requisitos", ...o.requirements.map(r => `- [${r.status === "validated" ? "x" : " "}] ${r.id} (${r.kind}) ${excerpt(r.acceptance)}\n  Evidências: ${r.evidenceIds.join(", ") || "pendentes"}`),
     ...(o.microReviews?.length ? ["## Dupla revisão", ...o.microReviews.map(v =>
-      `${v.verdict.requirementId} · ${v.role === "lead" ? "Orquestrador" : "Revisor"} · ${v.accepted ? "aprovado" : "reprovado"} · ${v.revision} — ${v.reason} — ${v.verdict.justification}`)] : []),
-    "## Auditorias", ...o.audits.map(a => `${a.id}: ${a.decision} — ${a.reason}\n${a.verdicts.map(v => `${v.requirementId}: ${v.justification}`).join("\n")}`),
-    "## Testes", ...o.evidence.map(e => `${e.id}: ${e.command}\nSaída ${e.exitCode ?? "indisponível"}; casos ${e.cases.length}; válida: ${e.valid}; revisão ${e.revision}\n${e.reason}`),
+      `${v.verdict.requirementId} · ${v.role === "lead" ? "Orquestrador" : "Revisor"} · ${v.accepted ? "aprovado" : "reprovado"} · ${v.revision} — ${excerpt(v.reason)} — ${excerpt(v.verdict.justification)}`)] : []),
+    "## Auditorias", ...o.audits.map(a => `${a.id}: ${a.decision} — ${excerpt(a.reason)}\n${a.verdicts.map(v => `${v.requirementId}: ${excerpt(v.justification)}`).join("\n")}`),
+    "## Testes", ...o.evidence.map(e => `${e.stageId ?? ""} ${e.id}: ${commandSummary(e.command)}\nSaída ${e.exitCode ?? "indisponível"}; casos ${e.cases.length}; válida: ${e.valid}; revisão ${e.revision}\n${excerpt(e.reason)}\n${caseSummary(e.cases, e.casesTruncated)}`),
+    "## Material ausente", ...o.runs.filter(r => r.review && (r.review.counts.pending || r.review.counts.omitted || r.review.needsPages?.length))
+      .map(r => `${r.stageId ?? ""} ${r.role}: pendentes ${r.review!.counts.pending}; omitidos ${r.review!.counts.omitted}; páginas solicitadas ${r.review!.needsPages?.length ?? 0}`),
+    "## Consumo por papel", ...roles.map(role => consumptionLine(role, reportedUsage([{ ...o, runs: o.runs.filter(r => r.role === role) }]), true)),
+    consumptionLine("Total", reportedUsage([o]), !!o.runs.length), "Estimativas de reserva não são consumo reportado.",
+    ...reservations.map(r => `${r.role} · reserva estimada: ${r.estimate.tokens} tokens · US$ ${r.estimate.costUsd}`),
     "## Retomada", "No painel Supervisionado, confira o motivo, edite limites se necessário e use Retomar. O consumo e o checklist serão preservados.",
-  ].join("\n\n");
+  ].map(redact).join("\n\n");
 }
 export function writeViews(root: string, queue: SupervisedQueue, objectives: SupervisedObjective[], o: SupervisedObjective) {
   atomicWrite(root, ".autopilot/queue.json", JSON.stringify({ queue, objectives: objectives.map(({ id, position, sourcePath, status }) => ({ id, position, sourcePath, status })) }, null, 2));

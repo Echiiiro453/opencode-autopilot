@@ -6,7 +6,7 @@ import { test, type TestContext } from 'node:test';
 import { initialPrompt, type Adapter, type AutoResolveResult, type SessionSnapshot } from '../server/adapter';
 import { Scheduler } from '../server/scheduler';
 import { Store, type NewTask } from '../server/store';
-import { autonomousFormAnswer, completionSignal } from '../server/opencode-public';
+import { autonomousFormAnswer, completionSignal, emptySessionDetail } from '../server/opencode-public';
 import { discoverValidationCommand } from '../server/validation-discovery';
 import type { Task } from '../shared/types';
 const Q = String.fromCharCode(34);
@@ -31,9 +31,17 @@ class FakeAdapter implements Adapter {
     if (options?.readOnly) this.readOnly.add(task.sessionId!);
   }
   async send(_task: Task) {}
+  async sessionDetail() {
+    return { ...emptySessionDetail(), diffs: [{ file: "a.ts", patch: "+feito", status: "added" as const, additions: 1, deletions: 0 }] };
+  }
   async sendText(task: Task, text: string) {
     this.prompts.set(task.promptId!, text);
-    if (this.verifierReply) this.snapshots.set(task.sessionId!, this.verifierReply(task));
+    if (this.verifierReply) {
+      const reply = this.verifierReply(task);
+      const id = text.match(/--- \*?([a-f0-9]{64}) \d+-\d+ resultado-execucao\.txt/)?.[1];
+      if (id && reply.latestResult) reply.latestResult = reply.latestResult.replace("RESULT_PAGE_ID", id);
+      this.snapshots.set(task.sessionId!, reply);
+    }
   }
   async interrupt(task: Task) { this.interrupted.push(task.sessionId!); }
   async inspect(task: Task) {
@@ -566,7 +574,7 @@ test('descoberta de validacao pelo package.json', async t => {
   assert.match(discoverValidationCommand(proj), /npm(\.cmd)? test/);
 });
 const approval = JSON.stringify({ approved: true, justification: 'Conferido', gaps: [],
-  references: [{ path: 'resultado-execucao.txt', quote: 'Resultado público' }] });
+  references: [{ path: 'resultado-execucao.txt', quote: 'Resultado público', pageId: 'RESULT_PAGE_ID' }] });
 const rejection = JSON.stringify({ approved: false, justification: 'Falta cobertura', gaps: ['Teste o caso vazio'] });
 const finished = (activityKey = 'a1') => snap({ active: false, outcome: 'succeeded', activityKey,
   result: 'Resultado público\nAUTOPILOT_DONE', tokens: 20, costUsd: 0.1 });

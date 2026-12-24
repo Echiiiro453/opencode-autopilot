@@ -1,16 +1,44 @@
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
+import type { TestCase, TestCommand } from "../shared/supervised";
+import { parseCases } from "./supervised-protocol";
+import { redact } from "./supervised-files";
 
-export interface ValidationResult { ok: boolean; output: string; exitCode?: number | null }
+type Parser = TestCommand["parser"];
+export interface ValidationResult {
+  ok: boolean; output: string; exitCode?: number | null;
+  cases?: TestCase[]; casesTruncated?: boolean; durationMs?: number;
+}
 
 const MAX_OUTPUT_CHARS = 64_000;
-/** Only the tail of an oversized chunk is decoded, bounding memory spikes. */
+/** Decode oversized chunks incrementally; a failure may be at the very start. */
 const MAX_CHUNK_BYTES = 262_144;
 /** Grace period after the shell exits to collect buffered output. */
 const EXIT_GRACE_MS = 250;
 
-export function validate(command: string, cwd: string, signal: AbortSignal): Promise<ValidationResult> {
+export function validate(command: string, cwd: string, signal: AbortSignal, parser?: Parser): Promise<ValidationResult> {
   return new Promise((resolve) => {
+    const started = Date.now();
+    const cases: TestCase[] = [];
+    let casesTruncated = false, chars = 0;
+    function collect(line: string) {
+      if (!line || cases.length >= 4000 || chars > 128_000) {
+        if (line) casesTruncated = true;
+        return;
+      }
+      // Classic commands have no registered parser. Match output, never infer a
+      // runner from the command name (node and vitest share the same symbols).
+      const parsed = parser ? parseCases(line, parser) : /^(?:not )?ok\s/i.test(line.trimStart())
+        ? parseCases(line, "tap") : line.includes("::") ? parseCases(line, "pytest") : parseCases(line, "node");
+      for (const item of parsed) {
+        const name = redact(item.name);
+        if (cases.length >= 4000 || (chars += name.length) > 128_000) {
+          casesTruncated = true;
+          return;
+        }
+        cases.push({ ...item, name });
+      }
+    }
     // The validation is a separate test run, even when Autopilot itself is
     // being exercised by node:test. Inheriting this flag silently runs zero cases.
     const env = { ...process.env };
@@ -24,26 +52,48 @@ export function validate(command: string, cwd: string, signal: AbortSignal): Pro
     let exitTimer: ReturnType<typeof setTimeout> | undefined;
     // A decoder per stream: multibyte UTF-8 split across chunks must not
     // turn into replacement characters.
-    const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
     const append = (text: string) => {
       if (text) output = (output + text).slice(-MAX_OUTPUT_CHARS);
     };
-    const onData = (decoder: StringDecoder) => (chunk: Buffer) => {
-      const tail = chunk.length > MAX_CHUNK_BYTES ? chunk.subarray(chunk.length - MAX_CHUNK_BYTES) : chunk;
-      append(decoder.write(tail));
+    const watch = (stream: typeof child.stdout) => {
+      const decoder = new StringDecoder("utf8");
+      let partial = "", oversized = false;
+      stream?.on("data", (chunk: Buffer) => {
+        for (let i = 0; i < chunk.length; i += MAX_CHUNK_BYTES) {
+          const text = decoder.write(chunk.subarray(i, i + MAX_CHUNK_BYTES));
+          append(text);
+          const lines = text.split("\n");
+          for (const [index, line] of lines.entries()) {
+            if (!oversized) {
+              const room = 16_384 - partial.length;
+              partial += line.slice(0, room);
+              if (line.length > room) casesTruncated = oversized = true;
+            }
+            if (index < lines.length - 1) {
+              collect(partial.replace(/\r$/, ""));
+              partial = "";
+              oversized = false;
+            }
+          }
+        }
+      });
+      return () => {
+        const end = decoder.end();
+        append(end);
+        collect(partial + end);
+        stream?.destroy();
+      };
     };
-    child.stdout?.on("data", onData(decoders.stdout));
-    child.stderr?.on("data", onData(decoders.stderr));
+    const stdout = watch(child.stdout), stderr = watch(child.stderr);
     const finish = (ok: boolean, suffix: string, exitCode: number | null = null) => {
       if (settled) return;
       settled = true;
       if (exitTimer) clearTimeout(exitTimer);
       signal.removeEventListener("abort", abort);
-      append(decoders.stdout.end());
-      append(decoders.stderr.end());
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      resolve({ ok, output: `${output}\n${suffix}`, exitCode });
+      stdout();
+      stderr();
+      resolve({ ok, output: redact(`${output}\n${suffix}`), exitCode, durationMs: Date.now() - started,
+        cases, casesTruncated });
     };
     const abort = () => {
       if (!child.pid) return;

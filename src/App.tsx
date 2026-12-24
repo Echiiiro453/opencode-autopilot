@@ -8,7 +8,9 @@ import {
 } from "lucide-react";
 import type { AgentOption, AuditEvent, DiffView, ModelOption, OpenCodeOptions, PermissionView, SessionMessageView, Snapshot, Task, TaskLimits, TaskSessionDetail, TaskStatus } from "../shared/types";
 import { SESSION_EXPORT_MAX_BYTES, SESSION_EXPORT_SIZE_ERROR, type ParsedSessionExport } from "../shared/session-export";
-import { Supervised } from "./Supervised";
+import { Commands, StageOptions, Supervised } from "./Supervised";
+import { stagedPayload } from "./staged";
+import "./supervised.css";
 import { verifierSummary } from "../shared/types";
 
 const isActive = (task: Task) => ["running", "validating", "verifying"].includes(task.status);
@@ -200,6 +202,7 @@ function Dialog({ onClose, busy = false, label, describedBy, className = "", chi
 export function App() {
   const { state, link } = useSnapshot();
   const [view, setView] = useState("overview");
+  const [queueId, setQueueId] = useState<string>();
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
   const [creating, setCreating] = useState(false);
@@ -270,7 +273,7 @@ export function App() {
           <span className="mode-icon">{banner.icon}</span><div><strong>{banner.title}</strong><span>{banner.text}</span></div><span className="mode-tag">{banner.tag}</span>
         </div>
 
-        {view === "supervised" && state && <Supervised state={state.supervised ?? { queues: [], objectives: [] }} root={state.workspaceRoot} mode={state.mode} />}
+        {view === "supervised" && state && <Supervised initialQueue={queueId} state={state.supervised ?? { queues: [], objectives: [] }} root={state.workspaceRoot} mode={state.mode} />}
         {(view === "overview" || view === "queue") && <>
           <section className="metrics" aria-label="Métricas de execução">
             <Metric label="Sessões ativas" value={`${active.length}`} suffix="/ 1" icon={<Terminal size={18} />} note={waiting ?? (active.length ? "Execução em andamento" : "Pronto para o próximo objetivo")} accent />
@@ -324,7 +327,7 @@ export function App() {
         <footer className="page-footer"><span>AUTOPILOT <span>/</span> Menos supervisão. Mais progresso.</span><span><ShieldCheck size={13} /> Seus objetivos. Seus limites.</span></footer>
       </main>
     </div>
-    {creating && state && <CreateTask root={state.workspaceRoot} allowAny={state.allowAnyWorkspace} mode={state.mode} onClose={() => setCreating(false)} onCreated={() => { setCreating(false); setView("queue"); setFilter("all"); }} />}
+    {creating && state && <CreateTask root={state.workspaceRoot} allowAny={state.allowAnyWorkspace} mode={state.mode} onClose={() => setCreating(false)} onCreated={id => { setCreating(false); setQueueId(id); setView(id ? "supervised" : "queue"); setFilter("all"); }} />}
     {/* A chave reinicia abas, avisos e leitura da sessão a cada tarefa aberta, evitando que estados de uma tarefa valem para outra. */}
     {selectedTask && <TaskDetail key={selectedTask.id} task={selectedTask} onClose={() => setSelected(undefined)} busy={busy} onAction={action} />}
   </div>;
@@ -349,7 +352,7 @@ function readSelection(data: FormData) {
     verifierModel: String(data.get("verifierModel") || ""), subagents, subagentModels };
 }
 
-function SelectionFields({ task }: { task?: Task }) {
+function SelectionFields({ task, staged }: { task?: Task; staged?: boolean }) {
   const runtimeHint = useId();
   const [options, setOptions] = useState<OpenCodeOptions>();
   const [optionsError, setOptionsError] = useState("");
@@ -397,15 +400,18 @@ function SelectionFields({ task }: { task?: Task }) {
   return <>
     <div className="form-divider"><Cpu size={15} /> Orquestração no OpenCode</div>
     <div className="form-grid execution-grid">
-      <label>Modelo do orquestrador <span className="optional">opcional</span><select name="model" value={model} disabled={!options && !task} onChange={e => setModel(e.target.value)} aria-describedby={runtimeHint}>
+      <label>{staged ? "Modelo executor" : "Modelo do orquestrador"} <span className="optional">opcional</span><select name="model" value={model} disabled={!options && !task} onChange={e => setModel(e.target.value)} aria-describedby={runtimeHint}>
         {options || task ? <option value="" disabled={!!(task?.sessionId && task.model)}>{defaultName ? `Padrão do OpenCode · ${defaultName}` : "Padrão do OpenCode"}</option> : <option value="">{optionsError ? "Padrão do OpenCode" : "Carregando modelos…"}</option>}
         {Object.entries(providers).map(([provider, items]) => <optgroup key={provider} label={provider}>{items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</optgroup>)}
       </select></label>
-      <label>Agente orquestrador <span className="optional">opcional</span><select name="agent" value={agent} disabled={!options && !task} onChange={e => setAgent(e.target.value)} aria-describedby={runtimeHint}>
+      <label>{staged ? "Agente executor" : "Agente orquestrador"} <span className="optional">opcional</span><select name="agent" value={agent} disabled={!options && !task} onChange={e => setAgent(e.target.value)} aria-describedby={runtimeHint}>
         {options || task ? <option value="" disabled={!!(task?.sessionId && task.agent)}>Padrão do OpenCode</option> : <option value="">{optionsError ? "Padrão do OpenCode" : "Carregando agentes…"}</option>}
         {catalogAgents.map(item => <option key={item.id} value={item.id} title={item.description}>{item.name}</option>)}
       </select>{agent && <small className="agent-description">{catalogAgents.find(item => item.id === agent)?.description}</small>}</label>
-      <label>Modelo verificador (opcional)
+      {staged ? [["plannerModel", "Planejador", "revisor"], ["reviewerModel", "Revisor técnico", "executor"], ["leadModel", "Orquestrador", "planejador"]].map(([key, name, fallback]) =>
+        <label key={key}>{name}<select name={key}><option value="">Mesmo modelo do {fallback}</option>
+          {models.map(m => <option key={m.id} value={m.id}>{m.name} · {m.id}</option>)}
+        </select></label>) : <><label>Modelo verificador (opcional)
         <select name="verifierModel" value={verifierModel} disabled={!options && !task} onChange={e => setVerifierModel(e.target.value)}>
           <option value="">— nenhum —</option>
           {Object.entries(providers).map(([provider, items]) => <optgroup key={provider} label={provider}>{items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</optgroup>)}
@@ -425,7 +431,7 @@ function SelectionFields({ task }: { task?: Task }) {
         </label>)}
         {!!subagents.length && <small>O modelo é uma instrução ao orquestrador. O uso depende da ferramenta e do subagente aceitarem essa configuração; não é garantido pelo Autopilot.</small>}
         {!!subagents.length && <label>Subagentes simultâneos (máx.)<select name="maxParallelSubagents" defaultValue={task?.maxParallelSubagents ?? 3}>{(task ? [1, 2, 3, 4, 5, 6, 7, 8] : [1, 2, 3, 4, 6, 8]).map(n => <option key={n} value={n}>{n}</option>)}</select></label>}
-      </fieldset>
+      </fieldset></>}
       <p id={runtimeHint} className="form-hint" role="status">{optionsError
         ? <>Não foi possível carregar modelos e agentes ({optionsError}). {!task && "A tarefa será criada com o padrão do OpenCode."}<button type="button" className="link-button" onClick={() => setOptionsAttempt(attempt => attempt + 1)}><RefreshCw size={12} />Tentar novamente</button></>
         : options ? <>A sessão é executada de verdade pelo OpenCode e consome créditos do provedor configurado nele. Sem escolha, vale o padrão{defaultName ? ` (${defaultName})` : ""}. Com subagentes marcados, o orquestrador delega as partes independentes e integra o resultado.{!models.length && !agents.length && " O OpenCode não informou modelos ou agentes alternativos."}</>
@@ -434,7 +440,7 @@ function SelectionFields({ task }: { task?: Task }) {
   </>;
 }
 
-function CreateTask({ root, allowAny, mode, onClose, onCreated }: { root: string; allowAny?: boolean; mode: string; onClose: () => void; onCreated: () => void }) {
+function CreateTask({ root, allowAny, mode, onClose, onCreated }: { root: string; allowAny?: boolean; mode: string; onClose: () => void; onCreated: (queueId?: string) => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const real = mode === "opencode";
@@ -448,6 +454,9 @@ function CreateTask({ root, allowAny, mode, onClose, onCreated }: { root: string
   const [attemptLimit, setAttemptLimit] = useState(5);
   const [cycleLimit, setCycleLimit] = useState(5);
   const [autonomy, setAutonomy] = useState("full");
+  const staged = autonomy === "staged";
+  const [commands, setCommands] = useState("");
+  const [requestId] = useState(() => crypto.randomUUID());
   const [costLimit, setCostLimit] = useState(2);
   const [idleLimit, setIdleLimit] = useState(10);
   const sessionExportWorker = useRef<Worker | null>(null);
@@ -500,11 +509,18 @@ function CreateTask({ root, allowAny, mode, onClose, onCreated }: { root: string
   }
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || sessionExportLoading || sessionExportError) return;
+    if (busy || !staged && (sessionExportLoading || sessionExportError)) return;
     const data = new FormData(event.currentTarget);
     const { model, agent, verifierModel, subagents, subagentModels } = readSelection(data);
     setBusy(true); setError("");
     try {
+      if (staged) {
+        const payload = stagedPayload(data, [{ path: instructions.name, content: instructions.text, watchSource: false }], commands, requestId);
+        const result = await post("/api/supervised/queues", payload) as { queue?: { id: string } };
+        if (!result?.queue?.id) throw new Error("Não foi possível confirmar o cadastro da fila.");
+        onCreated(result.queue.id);
+        return;
+      }
       await post("/api/tasks", {
         title: data.get("title"), objective: data.get("objective") || "", workspace: data.get("workspace"),
         ...(instructions.text.trim() ? { instructionsMarkdown: instructions.text, instructionsFileName: instructions.name || "instrucoes.md" } : {}),
@@ -526,16 +542,18 @@ function CreateTask({ root, allowAny, mode, onClose, onCreated }: { root: string
   return <Dialog onClose={onClose} busy={busy} label={label} describedBy={description}><div className="modal-heading"><div><span className="eyebrow">PRÓXIMO OBJETIVO</span><h2 id={label}>O que vamos fazer?</h2><p id={description}>Uma tarefa clara, com limites definidos.</p></div><button className="icon-button" aria-label="Fechar" disabled={busy} onClick={onClose}><X size={20} /></button></div>
     <form onSubmit={submit}>
       <label>Nome da tarefa<input name="title" data-autofocus required minLength={3} maxLength={120} placeholder="Ex.: Melhorar a cobertura de testes" /></label>
-      <label>Objetivo {hasAttachment && <span className="optional">opcional com anexo</span>}<textarea name="objective" required={!hasAttachment} minLength={hasAttachment ? undefined : 10} maxLength={20000} rows={4} placeholder={hasAttachment ? "Opcional: sem objetivo, o agente continua a partir do anexo abaixo." : "Descreva o resultado esperado, o escopo e os critérios de conclusão…"} /></label>
+      <label>Autonomia<select name="autonomy" value={autonomy} onChange={e => setAutonomy(e.target.value)}><option value="full">Total — decide, aprova permissões, repara e tenta de novo sozinho</option><option value="supervised">Supervisionada — espera você em permissões, falhas e formulários</option><option value="staged" disabled={!real}>Por etapas{!real && " — requer OpenCode"}</option></select></label>
+      {staged && <StageOptions />}
+      <label hidden={staged} style={staged ? { display: "none" } : undefined}>Objetivo {hasAttachment && <span className="optional">opcional com anexo</span>}<textarea disabled={staged} name="objective" required={!hasAttachment} minLength={hasAttachment ? undefined : 10} maxLength={20000} rows={4} placeholder={hasAttachment ? "Opcional: sem objetivo, o agente continua a partir do anexo abaixo." : "Descreva o resultado esperado, o escopo e os critérios de conclusão…"} /></label>
       <div className="instructions-md">
-        <label>Instruções via arquivo .md <span className="optional">opcional</span><input type="file" accept=".md,.markdown,text/markdown" onChange={e => { void loadInstructions(e.target.files?.[0]); e.target.value = ""; }} /></label>
+        <label>Instruções via arquivo .md <span className="optional">{staged ? "obrigatório" : "opcional"}</span><input type="file" accept=".md,.markdown,text/markdown" onChange={e => { void loadInstructions(e.target.files?.[0]); e.target.value = ""; }} /></label>
         {instructionsError && <p className="form-hint" role="alert">{instructionsError}</p>}
         {instructions.text.trim() ? <>
           <p className="form-hint" role="status">Carregado: <code>{instructions.name}</code> · {instructions.text.length.toLocaleString("pt-BR")} caracteres. O conteúdo vai junto no prompt do agente. <button type="button" className="link-button" onClick={() => setInstructions({ name: "", text: "" })}>Remover</button></p>
           <label>Conteúdo do .md (editável)<textarea value={instructions.text} rows={8} onChange={e => setInstructions(current => ({ ...current, text: e.target.value }))} /></label>
-        </> : <p className="form-hint">Anexe um .md com as instruções detalhadas; com ele, o objetivo acima vira opcional.</p>}
+        </> : <p className="form-hint">{staged ? "O Markdown define o objetivo completo." : "Anexe um .md com as instruções detalhadas; com ele, o objetivo acima vira opcional."}</p>}
       </div>
-      <div className="instructions-md">
+      {!staged && <div className="instructions-md">
         <label>Exportação de sessão do OpenCode <span className="optional">opcional · até 64 MB, com ou sem extensão</span><input type="file" disabled={busy} onChange={e => { loadSessionExport(e.target.files?.[0]); e.target.value = ""; }} /></label>
         {sessionExportLoading && <p className="form-hint" role="status">Lendo e verificando a exportação…</p>}
         {sessionExportError && <p className="form-hint" role="alert">{sessionExportError} <button type="button" className="link-button" onClick={() => setSessionExportError("")}>Continuar sem exportação</button></p>}
@@ -543,27 +561,29 @@ function CreateTask({ root, allowAny, mode, onClose, onCreated }: { root: string
           <p className="form-hint" role="status">Carregado: <code>{sessionExport.name}</code> · sessão “{sessionExport.parsed.title}” · {sessionExport.parsed.messageCount} mensagens ({sessionExport.parsed.userCount} suas, {sessionExport.parsed.assistantCount} do assistente){sessionExport.parsed.truncated ? " · transcrição resumida por tamanho" : ""}. O agente continua de onde a sessão parou. <button type="button" className="link-button" onClick={() => setSessionExport(null)}>Remover</button></p>
           <details><summary>Ver transcrição que vai para o agente</summary><pre className="session-context-preview">{sessionExport.parsed.context}</pre></details>
         </> : <p className="form-hint">Selecione a exportação do OpenCode, inclusive arquivos sem extensão como <code>sessao</code>. O formato JSON é reconhecido pelo conteúdo; não precisa renomear. Só mensagens e resumo das ferramentas entram no contexto.</p>}
-      </div>
+      </div>}
       <label>Pasta do projeto<input name="workspace" defaultValue={root} required aria-describedby={workspaceHint} /><small id={workspaceHint} aria-hidden="true">{allowAny ? "Qualquer pasta do PC é aceita; digite o caminho completo." : `Deve estar dentro de ${root}`}</small></label>
-      <label>Comando de validação <span className="optional">opcional</span><input name="validationCommand" placeholder="Ex.: npm test" maxLength={2000} aria-describedby={validationHint} /><small id={validationHint} aria-hidden="true">{mode === "demo" ? "No modo demo, nenhum comando é executado." : "Vazio na autonomia total: o Autopilot descobre o teste do projeto e manda o agente reparar se falhar."}</small></label>
-      <label>Autonomia<select name="autonomy" value={autonomy} onChange={e => setAutonomy(e.target.value === "supervised" ? "supervised" : "full")}><option value="full">Total — decide, aprova permissões, repara e tenta de novo sozinho</option><option value="supervised">Supervisionada — espera você em permissões, falhas e formulários</option></select></label>
+      {staged ? <Commands text={commands} setText={setCommands} /> : <label>Comando de validação <span className="optional">opcional</span><input name="validationCommand" placeholder="Ex.: npm test" maxLength={2000} aria-describedby={validationHint} /><small id={validationHint} aria-hidden="true">{mode === "demo" ? "No modo demo, nenhum comando é executado." : "Vazio na autonomia total: o Autopilot descobre o teste do projeto e manda o agente reparar se falhar."}</small></label>}
       <div className="form-divider"><ShieldCheck size={15} /> Limites desta tarefa</div>
-      <button type="button" className="button secondary" onClick={() => { setRuntime(480); setTokenLimit(0); setAttemptLimit(10); setCycleLimit(100); setAutonomy("full"); }}><Clock3 size={15} />Aplicar longa duração — 8 horas</button>
+      {!staged && <><button type="button" className="button secondary" onClick={() => { setRuntime(480); setTokenLimit(0); setAttemptLimit(10); setCycleLimit(100); setAutonomy("full"); }}><Clock3 size={15} />Aplicar longa duração — 8 horas</button>
       <button type="button" className="button secondary" onClick={() => { setRuntime(0); setTokenLimit(0); setAttemptLimit(0); setCycleLimit(0); setCostLimit(0); setIdleLimit(0); setAutonomy("full"); }}>Sem limites — zerar todos</button>
       <p className="form-hint">Perfil de 8h: autonomia total, sem teto de tokens, 100 ciclos e até 10 tentativas. O limite de custo abaixo continua valendo. A tarefa encerra antes se concluir o objetivo.</p>
-      <p className="form-hint">0 = ilimitado em cada campo abaixo. Consumo continua sendo registrado. Conclusão do objetivo, pausa e cancelamento manual continuam funcionando.</p>
+      <p className="form-hint">0 = ilimitado em cada campo abaixo. Consumo continua sendo registrado. Conclusão do objetivo, pausa e cancelamento manual continuam funcionando.</p></>}
       <div className="form-grid">
         <label>Tempo máximo (min, 0 = ilimitado)<input name="maxRuntimeMinutes" type="number" min={0} max={1440} value={runtime} onChange={e => setRuntime(Number(e.target.value))} required /></label>
-        <label>Inatividade (min, 0 = ilimitado)<input name="idleTimeoutMinutes" type="number" min={0} max={60} value={idleLimit} onChange={e => setIdleLimit(Number(e.target.value))} required /></label>
+        {!staged && <label>Inatividade (min, 0 = ilimitado)<input name="idleTimeoutMinutes" type="number" min={0} max={60} value={idleLimit} onChange={e => setIdleLimit(Number(e.target.value))} required /></label>}
         <label>Tokens no total (0 = sem teto)<input name="maxTokens" type="number" min={0} max={10000000} value={tokenLimit} onChange={e => setTokenLimit(Number(e.target.value))} required /></label>
         <label>Custo total (US$, 0 = ilimitado)<input name="maxCostUsd" type="number" min={0} max={1000} step={0.01} value={costLimit} onChange={e => setCostLimit(Number(e.target.value))} required /></label>
-        <label>Tentativas (0 = ilimitado)<input name="maxAttempts" type="number" min={0} max={10} value={attemptLimit} onChange={e => setAttemptLimit(Number(e.target.value))} required /></label>
+        {staged ? <>
+          <label>Correções (0 = ilimitado)<input type="number" name="maxCorrections" required min={0} max={1000} defaultValue={3} /></label>
+          <label>Sem progresso (0 = ilimitado)<input type="number" name="maxNoProgress" required min={0} max={1000} defaultValue={3} /></label>
+        </> : <><label>Tentativas (0 = ilimitado)<input name="maxAttempts" type="number" min={0} max={10} value={attemptLimit} onChange={e => setAttemptLimit(Number(e.target.value))} required /></label>
         <label>Ciclos de continuação/reparo (0 = ilimitado)<input name="maxCycles" type="number" min={0} max={1000} value={cycleLimit} onChange={e => setCycleLimit(Number(e.target.value))} required /></label>
-        <label>Prioridade<select name="priority" defaultValue="0"><option value="0">Normal</option><option value="5">Alta</option><option value="10">Urgente</option></select></label>
+        <label>Prioridade<select name="priority" defaultValue="0"><option value="0">Normal</option><option value="5">Alta</option><option value="10">Urgente</option></select></label></>}
       </div>
-      {real && <SelectionFields />}
+      {real && <SelectionFields staged={staged} />}
       {error && <div className="notice error" role="alert">{error}</div>}
-      <div className="modal-footer"><button type="button" className="button secondary" disabled={busy} onClick={onClose}>Voltar</button><button className="button primary" disabled={busy || sessionExportLoading || Boolean(sessionExportError)}>{busy || sessionExportLoading ? <LoaderCircle size={16} className="spin" /> : <Plus size={16} />}Adicionar à fila</button></div>
+      <div className="modal-footer"><button type="button" className="button secondary" disabled={busy} onClick={onClose}>Voltar</button><button className="button primary" disabled={busy || (staged ? instructions.text.trim().length < 10 : sessionExportLoading || Boolean(sessionExportError))}>{busy || sessionExportLoading ? <LoaderCircle size={16} className="spin" /> : <Plus size={16} />}{staged ? "Iniciar por etapas" : "Adicionar à fila"}</button></div>
     </form>
   </Dialog>;
 }

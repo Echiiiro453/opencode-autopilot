@@ -1,6 +1,7 @@
 export type TaskStatus = "pending" | "running" | "validating" | "verifying" | "completed" | "paused" | "failed" | "cancelled";
 
 export interface VerifierState {
+  evidence?: { revision: string; pending: number; waived: number; exclusions: { path: string; source: "config" }[] };
   sessionId: string;
   promptId: string;
   dispatch: "prepared" | "sending" | "sent" | "done";
@@ -38,6 +39,11 @@ export interface TaskInstruction {
 }
 
 export interface Task {
+  evidenceExclusions?: string[];
+  maxEvidenceCollections?: number;
+  maxInvalidReviews?: number;
+  maxTransportErrors?: number;
+  confirmationPending?: boolean;
   /** Internal transport projection used by the supervised engine, not a classic task setting. */
   supervisionRole?: "planning" | "secondPlan" | "peer" | "lead" | "blind" | "coverage" | "executing" | "auditing" | "verifier";
   id: string;
@@ -131,7 +137,7 @@ export interface AuditEvent {
   message: string;
 }
 
-export type TaskLimits = Pick<Task, "maxAttempts" | "maxCycles" | "maxRuntimeMinutes" | "idleTimeoutMinutes" | "maxTokens" | "maxCostUsd">;
+export type TaskLimits = Pick<Task, "maxAttempts" | "maxCycles" | "maxRuntimeMinutes" | "idleTimeoutMinutes" | "maxTokens" | "maxCostUsd" | "maxEvidenceCollections" | "maxInvalidReviews" | "maxTransportErrors">;
 
 /** AI selection of a task: orchestrator model/agent, delegation and the future verifier. */
 export type TaskSelection = Pick<Task, "model" | "agent" | "subagents" | "subagentModels" | "maxParallelSubagents" | "verifierModel">;

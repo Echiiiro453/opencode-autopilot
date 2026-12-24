@@ -19,5 +19,20 @@
 .supervised-panel blockquote { border-left: 2px solid #64748b; padding-left: 12px; color: #a5b0c0; }
 .supervised-panel code { overflow-wrap: anywhere; }
 .supervised-panel button:disabled { opacity: .5; }
+.supervised-stack, .supervised-panel, .stage-list, .stage-card { min-width: 0; overflow-wrap: anywhere; }
+.supervised-stack, .stage-list { grid-template-columns: minmax(0, 1fr); }
+.stage-list { display: grid; padding: 0; list-style: none; gap: 12px; }
+.stage-card { border: 1px solid #374151; padding: 14px; border-radius: 10px; }
+.stage-card:is([data-status="blocked"], [data-status="paused"]) { border-color: #efb76a; }
+.stage-card[data-status="approved"] { border-left: 3px solid #54bf91; }
+.stage-card p { margin: 6px 0; }
+.stage-options { font-size: .9rem; line-height: 1.5; }
+.stage-options input[type="checkbox"] { width: auto; }
+.supervised-panel .button { white-space: normal; overflow-wrap: anywhere; height: auto; min-height: 40px; max-width: 100%; }
+@media (max-width: 520px) {
+  .supervised-panel { padding: 12px; }
+  .supervised-panel :is(label, input, select, textarea, form) { min-width: 0; max-width: 100%; }
+  .supervised-limits { grid-template-columns: minmax(0, 1fr); }
+}
 .strategy-table { width: 100%; border-collapse: collapse; font-size: .875rem; }
 .strategy-table th, .strategy-table td { text-align: left; padding: .7rem; border-bottom: 1px solid #8884; overflow-wrap: anywhere; min-width: 7rem; }

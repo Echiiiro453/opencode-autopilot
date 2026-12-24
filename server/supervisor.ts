@@ -1,24 +1,26 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { readFileSync } from "node:fs";
+import { z } from "zod";
 import type { Adapter, SessionSnapshot } from "./adapter";
 import type { Store } from "./store";
 import type { Task } from "../shared/types";
 import type { SupervisedObjective, SupervisedQueue, SupervisedRun, SupervisedLimits, Evidence, MicroReview } from "../shared/supervised";
 import { reportedUsage } from "../shared/supervised";
 import { SupervisedStore, digest, projectKey } from "./supervised-store";
-import { auditSources, backupProject, contained, objectiveReport, redact, revision, sourceChanged, writeViews } from "./supervised-files";
-import { addRequirements, decideAudit, parseCases, parseReply, planSchema, protocolPrompt, reviewSchema } from "./supervised-protocol";
-import { validate, type ValidationResult } from "./validator";
+import { backupProject, contained, objectiveReport, redact, revision, sourceChanged, writeViews } from "./supervised-files";
+import { changeSet, contextLimit, contextProtocol, pageRequest, requestProgress, selectForReview } from "./etapas-evidence";
+import { addRequirements, decideAudit, MissingConfiguration, parseCases, parseReply, planSchema, protocolPrompt, reviewSchema } from "./supervised-protocol";
+import { validate } from "./validator";
 import { HttpError } from "./errors";
 import { projectRoot } from "./config";
 import { resolveWorkspace } from "./workspace";
+import { activeStage, applyDecision, collectMissingProof, coveragePlan, coverageSchema, invalidateFinalAudit, nextStage, reconcileChanges, reserveDispatch, reviewLimit, settleStageReview, stageEvidence, stagedPrompt } from "./etapas-engine";
 
 function pendingTasks(q: SupervisedQueue, requirements: SupervisedObjective["requirements"]) {
   return q.rigorous ? requirements.filter(r => r.kind !== "option" && r.status !== "validated").map(r => r.id) : undefined;
 }
 
-type Runner = (command: string, workspace: string, signal: AbortSignal) => Promise<ValidationResult>;
+type Runner = typeof validate;
 const terminal = new Set(["completed", "skipped"]);
 
 /** Persistent state machine. AI messages are proposals; only this engine commits a completion. */
@@ -29,10 +31,12 @@ export class Supervisor {
 
   private alert(o: SupervisedObjective) {
     const notify = this.notifyObjective;
-    if (!notify) return;
+    if (!notify || o.activeStageId) return;
     // Nested transactions may still roll back. Check the committed state first.
     queueMicrotask(() => {
-      if (this.store.db.isOpen && this.db.objective(o.id).status === o.status) void notify(o);
+      if (this.store.db.isOpen && this.db.objective(o.id).status === o.status) {
+        void notify(o).catch(() => console.warn("Falha no alerta de objetivo."));
+      }
     });
   }
   private testJobs = new Map<string, { controller: AbortController; promise: Promise<void> }>();
@@ -74,7 +78,7 @@ export class Supervisor {
         if (terminal.has(o.status)) throw new HttpError(409, "Objetivo encerrado.");
         this.db.saveQueue({ ...q, status: "paused" });
         if (o.status === "running" || o.stopRequested) this.db.update(id, { stopRequested: "cancelled", reason: "Cancelamento solicitado." });
-        else this.db.update(id, { status: "cancelled", reason: "Cancelado pelo usuário." });
+        else this.stopStages(q, this.db.update(id, { status: "cancelled", reason: "Cancelado pelo usuário." }));
         this.testJobs.get(id)?.controller.abort();
         return;
       }
@@ -88,6 +92,48 @@ export class Supervisor {
         return;
       }
       if (["completed", "skipped", "cancelled"].includes(o.status)) throw new HttpError(409, "Cadastre uma nova execução para este objetivo encerrado.");
+      if (o.missingTest && !q.commands.some(c => !o.missingTest?.commandId || c.id === o.missingTest.commandId)) {
+        throw new HttpError(409, o.reason);
+      }
+      const allStagesApproved = !!q.staged && !!o.stages?.length && o.stages.every(s => s.status === "approved");
+      if (allStagesApproved && action !== "audit") {
+        if (!this.db.claim(q, o)) throw new HttpError(409, "Projeto ocupado.");
+        reconcileChanges(this.db, o, revision(q.workspace));
+      }
+      const afterReconcile = this.db.objective(id);
+      const stillAllApproved = !!q.staged && !!afterReconcile.stages?.length
+        && afterReconcile.stages.every(s => s.status === "approved");
+      if (afterReconcile.finalAudit && !stillAllApproved) {
+        invalidateFinalAudit(this.db, afterReconcile, "Mudança de revisão reabriu etapas durante a auditoria final.");
+      }
+      if (q.staged && ((action === "audit" && !stillAllApproved) || (stillAllApproved && action !== "audit")
+        || o.reason === "Documento alterado" || o.reason === "Plano persistido inválido")) {
+        throw new HttpError(409, "Plano indisponível para retomada ou auditoria final.");
+      }
+      if (allStagesApproved && action === "audit") {
+        if (!this.db.claim(q, o)) throw new HttpError(409, "Projeto ocupado.");
+        const current = revision(q.workspace);
+        if (current.hash !== o.revision) {
+          reconcileChanges(this.db, o, current);
+          const updated = this.db.objective(id);
+          if (!updated.stages?.every(s => s.status === "approved")) {
+            invalidateFinalAudit(this.db, updated, "Projeto mudou; auditoria final invalidada e etapas reabertas.");
+          }
+          this.db.release(q, this.db.objective(id));
+          return;
+        }
+        this.db.saveQueue({ ...q, status: "running", reason: "" });
+        this.db.update(id, { status: "running", phase: "testing", finalAudit: true, testCursor: 0,
+          audits: o.audits.map(a => ({ ...a, decision: "invalid",
+            reason: `${a.reason} Parecer invalidado antes de nova auditoria final.` })),
+          reason: "Auditoria final solicitada; executando a suíte global." });
+        return;
+      }
+      const stage = activeStage(o);
+      if (stage?.resumeStatus) {
+        this.db.transition(o, stage, stage.resumeStatus, "Retomada solicitada");
+        this.db.save(o);
+      }
       if (this.db.state().objectives.some(other => other.queueId === o.queueId && other.position < o.position && !terminal.has(other.status))) {
         throw new HttpError(409, "Resolva os objetivos anteriores primeiro.");
       }
@@ -110,7 +156,7 @@ export class Supervisor {
         this.db.update(id, { testCursor: o.testCursor });
       }
       this.db.saveQueue({ ...q, status: "running", startedAt: q.startedAt ?? Date.now(), reason: "" });
-      this.store.event(id, `Supervisionado: ${action}; limites e consumo preservados.`);
+      this.store.event(id, `Supervisionado: ${action === "retry" ? "nova tentativa" : action === "audit" ? "repetição de validação" : "retomada"}; motivo anterior: ${o.reason}; limites e consumo preservados.`);
     });
   }
   editLimits(queueId: string, limits: Partial<SupervisedLimits>, objectiveId?: string) {
@@ -131,10 +177,24 @@ export class Supervisor {
     this.db.update(o.id, { checkpoint: this.checkpoint(o, o.reason) });
     writeViews(q.workspace, q, this.db.state().objectives.filter(item => item.queueId === q.id), this.db.objective(o.id));
   }
+  private stopStages(q: SupervisedQueue, o: SupervisedObjective) {
+    if (!o.stages) return;
+    if (o.status === "cancelled") {
+      for (const stage of o.stages) {
+        if (!["approved", "cancelled"].includes(stage.status)) this.db.transition(o, stage, "cancelled", o.reason);
+      }
+      this.db.release(q, o);
+    } else {
+      const stage = activeStage(o);
+      if (stage) this.db.transition(o, stage, o.status === "blocked" ? "blocked" : "paused", o.reason);
+    }
+    this.db.save(o);
+  }
   private pause(q: SupervisedQueue, o: SupervisedObjective, reason: string, status: "paused" | "blocked" | "failed" = "paused") {
     this.store.transaction(() => {
       this.db.saveQueue({ ...this.db.queue(q.id), status: "paused", reason });
       const updated = this.db.update(o.id, { status, stopRequested: null, reason });
+      this.stopStages(q, updated);
       this.db.update(o.id, { checkpoint: this.checkpoint(updated, reason), report: objectiveReport(updated) });
       this.alert(updated);
       this.store.event(o.id, `Supervisionado: ${reason}`, "warning");
@@ -208,6 +268,7 @@ export class Supervisor {
         if (this.db.objective(o.id).status !== "running") return true;
       }
       o = this.db.objective(o.id);
+      if (q.staged && o.status !== "running" && !o.stopRequested) return true;
       const budget = this.budget(q, o);
       if (budget && !o.stopRequested) o = this.db.update(o.id, { stopRequested: "paused", reason: budget });
       if ((this.store.paused || this.db.queue(q.id).status === "paused") && !o.stopRequested) {
@@ -217,9 +278,18 @@ export class Supervisor {
         await this.stop(q, o);
         return true;
       }
+      if (o.plan && JSON.stringify(o.plan.registeredCommands) !== JSON.stringify(q.commands)) {
+        const missing = o.plan.registeredCommands.filter(c => !q!.commands.some(item => item.id === c.id));
+        this.pause(q, o, `Comandos divergentes do plano validado. Restaure commands[] da fila (id, command, parser): ${missing.map(c => c.id).join(", ") || "definições originais"}.`, "blocked");
+        return true;
+      }
+      if (activeStage(o)?.status === "cancelled") {
+        this.pause(q, o, "Etapa ativa cancelada.", "blocked");
+        return true;
+      }
       if (o.phase === "baseline") {
         const baseline = backupProject(q.workspace, this.artifactRoot, o);
-        o = this.db.update(o.id, { baseline, revision: baseline.hash, phase: "planning", reason: "Backup inicial salvo; extraindo requisitos." });
+        o = this.db.update(o.id, { baseline, observedRevision: q.staged ? baseline : undefined, revision: baseline.hash, phase: o.plan ? "executing" : "planning", reason: "Backup inicial salvo; extraindo requisitos." });
         this.publish(q, o);
         return true;
       }
@@ -228,9 +298,17 @@ export class Supervisor {
         return true;
       }
       if (!["planning", "secondPlan", "peer", "lead", "blind", "coverage", "executing", "auditing"].includes(o.phase)) return true;
+      if (o.reviewPair) {
+        await this.followPair(q, o);
+        return true;
+      }
       let run = o.runs.at(-1);
       if (!run || run.dispatch === "done" || run.role !== o.phase) {
         await this.prepare(q, o);
+        return true;
+      }
+      if (run.stageId && !this.reserveRun(o, run)) {
+        this.pause(q, o, "Reserva indisponível; confira os limites e a revisão.");
         return true;
       }
       await this.follow(q, o, run);
@@ -242,6 +320,12 @@ export class Supervisor {
         const run = current.runs.at(-1);
         if (run && run.dispatch !== "done") {
           const detail = redact(error instanceof Error ? error.message : String(error));
+          if (run.stageId && run.review && !current.reviewPair && !current.stopRequested && current.status === "running"
+            && activeStage(current)?.dispatchId === run.id) {
+            // Keep the same dispatch: inspect/reconcile it before any possible resend.
+            applyDecision(this.db, q, current, "transport", `Erro de transporte; reconciliar revisão: ${detail}`);
+            return true;
+          }
           this.db.update(o.id, { stopRequested: current.stopRequested ?? "paused", reason: `Estado da sessão incerto; reconciliação necessária antes de outra chamada. Origem: ${detail}` });
           this.db.saveQueue({ ...this.db.queue(q.id), status: "paused" });
         } else this.pause(q, current, redact(error instanceof Error ? error.message : "Falha de preparação."), "blocked");
@@ -266,44 +350,251 @@ export class Supervisor {
   }
   private saveRun(id: string, run: SupervisedRun) {
     const o = this.db.objective(id);
+    if (run.stageId) {
+      const stage = activeStage(o);
+      if (!stage || stage.planVersion !== run.planVersion || stage.id !== run.stageId
+        || (stage.dispatchId !== run.id && o.reviewPair?.peer !== run.id)) return o;
+      if (stage.dispatchId === run.id) stage.dispatch = run.dispatch === "creating" || run.dispatch === "created" ? "prepared" : run.dispatch;
+      o.runs = o.runs.map(r => r.id === run.id ? run : r);
+      this.store.transaction(() => {
+        if (run.dispatch === "done") this.db.finishReservation(id, run.id);
+        this.db.save(o);
+      });
+      return o;
+    }
     return this.db.update(id, { runs: o.runs.map(r => r.id === run.id ? run : r) });
+  }
+  private reserveRun(o: SupervisedObjective, run: SupervisedRun, deliveryChars?: number) {
+    const write = run.role === "executing";
+    const legacy = this.db.queue(o.queueId).readConcurrency === undefined;
+    const chars = run.prompt.length + (deliveryChars ?? (run.review ? JSON.stringify(this.db.delivery(run.promptId)).length : 0));
+    return this.db.beginReservation(o.id, {
+      id: run.id, stageId: run.stageId!, revision: run.revision!, snapshotHash: run.snapshotHash,
+      mode: write ? "exclusive-write" : "shared-read", role: write ? "executing" : "review",
+      estimate: legacy ? { tokens: 0, costUsd: 0, runtimeMs: 0 }
+        : { tokens: Math.ceil(chars / 4) + 1024, costUsd: 0.01, runtimeMs: 30_000 },
+    });
+  }
+  private snapshotHash(o: SupervisedObjective, run: SupervisedRun) {
+    return digest(JSON.stringify([o.revision, this.db.delivery(run.promptId), stageEvidence(o, activeStage(o)!)]));
   }
   private async prepare(q: SupervisedQueue, o: SupervisedObjective) {
     if (!this.adapter.sendText) throw new Error("Adaptador sem envio explícito de mensagens supervisionadas.");
     const role = o.phase as SupervisedRun["role"];
-    let sources: unknown;
+    let delivery: ReturnType<typeof selectForReview> | undefined;
+    const last = o.runs.at(-1);
+    if (o.plan && role === "executing") {
+      reconcileChanges(this.db, o, revision(q.workspace));
+      const next = nextStage(o);
+      if (next?.revalidate) {
+        next.revalidate = false;
+        o.activeStageId = next.id;
+        this.db.transition(o, next, "validating", "Repetição de validação sem nova implementação");
+        this.db.save({ ...o, phase: "testing", testCursor: 0 });
+        return;
+      }
+    }
+    const priorRun = last?.snapshotHash && role === "peer" ? o.runs.at(-2) : last;
+    const prior = priorRun?.role === role && priorRun.revision === o.revision && priorRun.review?.needsPages ? priorRun.review : undefined;
     if (role === "auditing" || role === "blind" || role === "peer" || role === "lead") {
       const current = revision(q.workspace);
       if (current.hash !== o.revision) {
+        const stage = activeStage(o);
+        if (stage) {
+          stage.retryCommands = undefined;
+          applyDecision(this.db, q, o, "obsolete", "Revisão obsoleta; repetição de validação.");
+          reconcileChanges(this.db, o, current);
+          return;
+        }
+        if (o.finalAudit) {
+          reconcileChanges(this.db, o, current);
+          invalidateFinalAudit(this.db, this.db.objective(o.id), "Revisão mudou durante auditoria final; etapas reabertas.");
+          return;
+        }
         this.db.update(o.id, { phase: "testing", testCursor: 0, reason: "Código mudou; repetindo validação obrigatória.", evidence: o.evidence.map(e => ({ ...e, valid: false })) });
         return;
       }
-      const captured = auditSources(q.workspace, current, o.baseline);
-      const before: Record<string, string> = {};
-      for (const [path, file] of Object.entries(o.baseline?.files ?? {})) {
-        if (file.hash === current.files[path]?.hash || /(^|\/)\.env|\.(pem|key|pfx)$/i.test(path)) continue;
-        const raw = readFileSync(contained(this.artifactRoot, `${o.id}/original/files/${path}`));
-        if (!raw.includes(0) && raw.length < 200_000) before[path] = redact(raw.toString("utf8"));
-      }
-      sources = { revision: current.hash, ...captured, originalChangedFiles: before, evidence: role === "peer" || role === "lead"
-          ? o.evidence.slice(o.evidence.length - o.testCursor).filter(e => e.revision === current.hash)
-          : o.evidence.filter(e => e.revision === current.hash),
-        ...(role === "auditing" ? { executorReport: o.memory } : {}) };
+      const micro = role === "peer" || role === "lead";
+      delivery = selectForReview({
+        changeSet: changeSet(o.baseline, current, q.workspace, contained(this.artifactRoot, `${o.id}/original/files`)),
+        document: o.content, stage: activeStage(o), needsPages: prior?.needsPages, budget: 230_000,
+        evidenceExclusions: q.evidenceExclusions, indexOffset: prior?.indexOffset,
+        requirements: o.plan?.requirements ?? o.requirements.filter(r => !micro || r.id === o.microtasks?.[0] || r.kind === "constraint"),
+        validationEvidence: (activeStage(o) ? stageEvidence(o, activeStage(o)!) : micro ? o.evidence.slice(o.evidence.length - o.testCursor) : o.evidence).filter(e => e.revision === current.hash),
+      });
     }
-    const previous = role === "executing" && !q.rigorous && !o.replaceExecutor ? o.runs.filter(r => r.role === "executing").at(-1) : undefined;
+    const previous = role === "executing" && !o.replaceExecutor
+      ? activeStage(o)?.status === "correcting" ? o.runs.findLast(r => r.role === "executing" && r.stageId === o.activeStageId && r.planVersion === o.planVersion)
+        : !q.rigorous ? o.runs.findLast(r => r.role === "executing")
+        : last?.role === "executing" && last.stageId === o.activeStageId && last.interrupted ? last : undefined
+      : undefined;
     const run: SupervisedRun = {
       id: randomUUID(), role, sessionId: previous?.sessionId ?? `ses_${randomUUID().replaceAll("-", "")}`,
-      promptId: `msg_${randomUUID().replaceAll("-", "")}`, prompt: protocolPrompt(role, q, o, sources),
+      promptId: `msg_${randomUUID().replaceAll("-", "")}`, prompt: q.staged && (o.plan || role === "coverage")
+        ? stagedPrompt(role, q, o) : protocolPrompt(role, q, delivery && o.content.length > 100_000
+          ? { ...o, content: "[truncado; veja origens em @objetivo]" } : o),
       dispatch: previous ? "created" : "prepared", startedAt: Date.now(),
       tokens: previous?.tokens ?? null, costUsd: previous?.costUsd ?? null, lastEventId: "", result: "",
       turnIds: previous?.turnIds ?? [], remindedTurns: previous?.remindedTurns ?? 0, compactionId: previous?.compactionId ?? "",
     };
-    this.db.update(o.id, { runs: [...o.runs, run], replaceExecutor: false, reason: `Etapa ${role} preparada; checkpoint salvo antes do envio.` });
+    if (delivery) {
+      run.prompt = redact(run.prompt) + "\n" + contextProtocol + "\n";
+      if (run.prompt.length + JSON.stringify(delivery).length > 490_000) throw new Error("Evidências excedem o orçamento da revisão; reduza o escopo.");
+      run.revision = o.revision;
+      run.review = { pageIds: delivery.pages.map(p => p.id), counts: delivery.counts,
+        requestedPages: prior?.needsPages,
+        rounds: prior?.rounds ?? 0, noGain: prior?.noGain ?? 0 };
+    }
+    const reason = `Etapa ${role} preparada; checkpoint salvo antes do envio.`;
+    if (o.plan) {
+      this.store.transaction(() => {
+        const latest = this.db.objective(o.id);
+        if (!this.canCall(q, latest) || latest.planVersion !== o.planVersion || latest.phase !== role
+          || latest.runs.length !== o.runs.length || latest.revision !== o.revision
+           || (!latest.finalAudit && (activeStage(latest) ?? nextStage(latest))?.id !== (activeStage(o) ?? nextStage(o))?.id)
+           || (!latest.finalAudit && !reserveDispatch(this.db, latest, run))) return;
+        if (delivery) this.db.saveDelivery(o.id, run.promptId, delivery);
+        if (delivery && role === "peer" && !prior && (q.readConcurrency ?? 1) > 1) {
+          const pair = structuredClone(latest);
+          const lead: SupervisedRun = { ...run, role: "lead", sessionId: `ses_${randomUUID().replaceAll("-", "")}`,
+            promptId: `msg_${randomUUID().replaceAll("-", "")}`, prompt: redact(stagedPrompt("lead", q, pair)) + "\n" + contextProtocol + "\n" };
+          if (!reserveDispatch(this.db, pair, lead)) throw new Error("Dupla indisponível.");
+          run.snapshotHash = lead.snapshotHash = this.snapshotHash(latest, run);
+          const chars = JSON.stringify(delivery).length;
+          if (lead.prompt.length + chars <= 490_000 && this.reserveRun(latest, run, chars) && this.reserveRun(latest, lead, chars)) {
+            this.db.saveDelivery(o.id, lead.promptId, delivery);
+            this.db.save({ ...pair, reviewPair: { peer: run.id, lead: lead.id }, runs: [...pair.runs, run, lead], reason });
+            return;
+          }
+          this.db.finishReservation(o.id, run.id);
+          delete run.snapshotHash;
+        }
+        this.db.save({ ...latest, runs: [...latest.runs, run], replaceExecutor: false, reason });
+      });
+    } else this.store.transaction(() => {
+      if (delivery) this.db.saveDelivery(o.id, run.promptId, delivery);
+      this.db.update(o.id, { runs: [...o.runs, run], replaceExecutor: false, reason });
+    });
     this.publish(q, this.db.objective(o.id));
   }
-  private async follow(q: SupervisedQueue, o: SupervisedObjective, run: SupervisedRun) {
+  private pairRuns(o: SupervisedObjective) {
+    const pair = o.reviewPair!;
+    const [peer, lead] = o.runs.slice(-2);
+    const stage = activeStage(o);
+    if (!stage || peer.id !== pair.peer || lead.id !== pair.lead || stage.dispatchId !== lead.id
+      || peer.role !== "peer" || lead.role !== "lead" || peer.sessionId === lead.sessionId
+      || stage.sessionId !== lead.sessionId || stage.promptId !== lead.promptId
+      || [peer, lead].some(r => r.stageId !== stage.id || r.planVersion !== stage.planVersion)) {
+      throw new Error("Despachos da dupla divergentes.");
+    }
+    return [peer, lead];
+  }
+  private async followPair(q: SupervisedQueue, o: SupervisedObjective) {
+    const [peer, lead] = this.pairRuns(o);
+    const held = this.db.reservations(o.id);
+    if (![peer, lead].every(run => held.some(r => r.id === run.id && r.mode === "shared-read"
+      && r.stageId === run.stageId && r.revision === run.revision && r.snapshotHash === run.snapshotHash))) {
+      throw new Error("Reserva da dupla divergente.");
+    }
+    const advance = (run: SupervisedRun) => this.follow(q, o, run);
+    let results: (SessionSnapshot | undefined)[] = [];
+    try {
+      if (o.reviewPair!.serialFirst) {
+        const leadFirst = o.reviewPair!.serialFirst === "lead";
+        const first = await advance(leadFirst ? lead : peer);
+        if (first && this.canCall(q, o)) {
+          const second = await advance(leadFirst ? peer : lead);
+          results = leadFirst ? [second, first] : [first, second];
+        }
+      } else {
+        // Never let a rejected sibling escape while another callback is still in flight.
+        const [a, b] = await Promise.allSettled([advance(peer), advance(lead)]);
+        if (a.status === "rejected" && b.status === "rejected") throw a.reason;
+        if (a.status === "fulfilled" && b.status === "fulfilled") results = [a.value, b.value];
+        else {
+          const refused = a.status === "rejected" ? peer : lead;
+          const error = a.status === "rejected" ? a.reason : b.status === "rejected" ? b.reason : undefined;
+          if (error?.status !== 409 || !["prepared", "created"].includes(refused.dispatch)) throw error;
+          // Explicit refusal only. Re-inspect the same session/prompt before retrying.
+          this.store.transaction(() => {
+            this.saveRun(o.id, refused);
+            this.db.update(o.id, { reviewPair: { ...o.reviewPair!, serialFirst: refused === peer ? "lead" : "peer" } });
+          });
+        }
+      }
+    } catch (error) {
+      const latest = this.db.objective(o.id);
+      if (!latest.stopRequested) {
+        const stage = activeStage(latest)!;
+        stage.counters.transportErrors = (stage.counters.transportErrors ?? 0) + 1;
+        this.db.save({ ...latest, stopRequested: "paused", reason: `Erro de transporte na dupla: ${redact(String(error))}` });
+      }
+    }
+    if (!this.canCall(q, o)) {
+      const latest = this.db.objective(o.id);
+      if (this.db.owns(q, latest) && latest.status === "running") {
+        await this.stop(q, latest.stopRequested ? latest : this.db.update(o.id, { stopRequested: "paused", reason: "Dupla interrompida." }));
+      }
+      return;
+    }
+    if (!results[0] || !results[1]) return;
+    this.store.transaction(() => {
+      let latest = this.db.objective(o.id);
+      if (!this.canCall(q, latest) || latest.phase !== "peer" || !latest.reviewPair) return;
+      const runs = this.pairRuns(latest);
+      const stage = activeStage(latest)!;
+      const stale = revision(q.workspace).hash !== latest.revision || stage.revision !== latest.revision
+        || runs.some((r, i) => r.id !== [peer, lead][i].id || r.sessionId !== [peer, lead][i].sessionId
+          || r.promptId !== [peer, lead][i].promptId || r.dispatch !== "sent" || r.revision !== latest.revision
+          || r.snapshotHash !== peer.snapshotHash || this.snapshotHash(latest, r) !== r.snapshotHash);
+      this.closePair(latest, results, stale);
+      if (stale) {
+        stage.retryCommands = undefined;
+        applyDecision(this.db, q, latest, "obsolete", "Captura da dupla alterada; repetindo validação.");
+        reconcileChanges(this.db, latest, revision(q.workspace));
+        return;
+      }
+      // Replay the existing E03/E05 decision gates in order, inside this one transaction.
+      for (const run of runs) {
+        latest = this.db.objective(o.id);
+        if (latest.phase !== run.role || !this.canCall(q, latest)) break;
+        Object.assign(activeStage(latest)!, { dispatchId: run.id, sessionId: run.sessionId, promptId: run.promptId, dispatch: "done" });
+        this.db.save(latest);
+        this.settle(q, latest, run, results[run.role === "peer" ? 0 : 1]!.latestResult ?? "");
+      }
+    });
+    this.publish(q, this.db.objective(o.id));
+  }
+  private closePair(o: SupervisedObjective, results: (SessionSnapshot | undefined)[], obsolete: boolean) {
+    const stage = activeStage(o)!;
+    const runs = this.pairRuns(o);
+    try {
+      for (const [i, run] of runs.entries()) {
+        const snapshot = results[i];
+        if (snapshot) Object.assign(run, this.observe(run, snapshot), { result: redact(snapshot.latestResult ?? "") });
+        run.dispatch = "done";
+        if (obsolete) stage.votes.push({ id: run.id, role: i ? "lead" : "peer", revision: run.revision!,
+          sessionId: run.sessionId, at: Date.now(), verdict: "obsolete", justification: "Dupla interrompida ou captura alterada." });
+      }
+      stage.dispatch = "done";
+      delete o.reviewPair;
+      this.db.save(o);
+    } finally {
+      for (const run of runs) this.db.finishReservation(o.id, run.id);
+    }
+  }
+  private async follow(q: SupervisedQueue, o: SupervisedObjective, run: SupervisedRun): Promise<SessionSnapshot | undefined> {
     const task = this.task(q, o, run);
     if (run.dispatch === "prepared") {
+      if (run.stageId) {
+        const observed = await this.adapter.inspect(task);
+        if (!this.canCall(q, o)) return;
+        if (observed.exists || observed.promptReceived) {
+          this.saveRun(o.id, { ...run, dispatch: observed.promptReceived ? "sent" : "created" });
+          return;
+        }
+        if (observed.exists !== false) return;
+      }
       this.saveRun(o.id, { ...run, dispatch: "creating" });
       await this.adapter.create(task, { readOnly: run.role !== "executing" });
       this.saveRun(o.id, { ...run, dispatch: "created" });
@@ -311,6 +602,10 @@ export class Supervisor {
     }
     if (run.dispatch === "creating") {
       const observed = await this.adapter.inspect(task);
+      if (run.stageId && run.review && observed.exists === false && !observed.promptReceived && this.canCall(q, o)) {
+        this.saveRun(o.id, { ...run, dispatch: "prepared" });
+        return;
+      }
       if (!observed.exists) {
         this.saveRun(o.id, { ...run, dispatch: "done" });
         this.pause(q, this.db.objective(o.id), "Criação da sessão não confirmada. Confira no OpenCode antes de tentar novamente.");
@@ -320,25 +615,55 @@ export class Supervisor {
       return;
     }
     if (run.dispatch === "created") {
+      if (run.stageId) {
+        const snapshot = await this.adapter.inspect(task);
+        if (snapshot.promptReceived) {
+          this.saveRun(o.id, { ...run, dispatch: "sent" });
+          return;
+        }
+        if (!snapshot.exists) {
+          if (o.reviewPair) throw new Error("Sessão da dupla não encontrada.");
+          if (!snapshot.active) this.db.finishReservation(o.id, run.id);
+          if (this.canCall(q, o)) this.pause(q, o, "Sessão preparada não encontrada; reconciliação necessária.");
+          return;
+        }
+        if (snapshot.active) return;
+      }
       // A previously used executor must be idle before accepting another stage.
-      if (o.runs.some(r => r.id !== run.id && r.sessionId === run.sessionId)) {
+      if (!run.stageId && o.runs.some(r => r.id !== run.id && r.sessionId === run.sessionId)) {
         const observed = await this.adapter.inspect(task);
         if (observed.active) return;
       }
       if (!this.canCall(q, o)) return;
       this.saveRun(o.id, { ...run, dispatch: "sending" });
-      await this.adapter.sendText!(task, run.prompt);
+      await this.adapter.sendText!(task, run.prompt + (run.review ? JSON.stringify(this.db.delivery(run.promptId)) : ""));
       this.saveRun(o.id, { ...run, dispatch: "sent" });
       return;
     }
     const snapshot = await this.adapter.inspect(task);
+    if (o.reviewPair && (snapshot.exists === false || (!snapshot.active && !snapshot.promptReceived))) {
+      throw new Error("Entrega da dupla não confirmada.");
+    }
     if (snapshot.exists === false) {
+      if (run.stageId) {
+        if (!snapshot.active) this.db.finishReservation(o.id, run.id);
+        if (this.canCall(q, o)) this.pause(q, o, "Sessão não encontrada; entrega pendente de reconciliação.");
+        return;
+      }
       this.saveRun(o.id, { ...run, dispatch: "done" });
       this.pause(q, this.db.objective(o.id), "Sessão não encontrada; objetivo preservado. Use nova tentativa após conferir o OpenCode.");
       return;
     }
-    if (run.dispatch === "sending") {
+    if (run.dispatch === "sending" || (run.stageId && run.dispatch === "sent" && !snapshot.promptReceived)) {
       if (!snapshot.promptReceived) {
+        if (run.stageId) {
+          this.saveRun(o.id, this.observe(run, snapshot));
+          if (!snapshot.active && this.canCall(q, o)) {
+            this.db.finishReservation(o.id, run.id);
+            this.pause(q, o, "Entrega não confirmada; reconciliando antes de qualquer reenvio.");
+          }
+          return;
+        }
         this.db.update(o.id, { stopRequested: "paused", reason: "Entrega não confirmada; reconciliando antes de qualquer reenvio." });
         return;
       }
@@ -362,13 +687,33 @@ export class Supervisor {
       this.db.update(o.id, { stopRequested: "paused", reason: "Sessão inativa sem término confirmado; sucesso não presumido." });
       return;
     }
+    if (o.reviewPair) {
+      if (snapshot.outcome !== "succeeded") throw new Error(`Revisão encerrada: ${snapshot.outcome}`);
+      return snapshot;
+    }
+    if (q.staged && snapshot.outcome === "succeeded") {
+      this.store.transaction(() => {
+        const latest = this.db.objective(o.id);
+        const last = latest.runs.at(-1);
+        if (!this.canCall(q, latest) || last?.id !== run.id || last.dispatch === "done" || latest.phase !== run.role
+          || (run.stageId && (latest.planVersion !== run.planVersion || activeStage(latest)?.dispatchId !== run.id))) return;
+        const done = this.saveRun(o.id, { ...run, dispatch: "done", result: redact(snapshot.latestResult ?? "") });
+        this.settle(q, done, run, snapshot.latestResult ?? "");
+      });
+      this.publish(q, this.db.objective(o.id));
+      return;
+    }
     this.saveRun(o.id, { ...run, dispatch: "done", result: redact(snapshot.latestResult ?? "") });
     o = this.db.objective(o.id);
     if (snapshot.outcome !== "succeeded") {
+      if (run.stageId && run.review) {
+        applyDecision(this.db, q, o, "transport", `Erro de transporte: sessão de revisão encerrada (${snapshot.outcome}).`);
+        return;
+      }
       this.pause(q, o, `Sessão encerrada sem sucesso: ${snapshot.outcome}.`, "failed");
       return;
     }
-    await this.settle(q, o, run, snapshot.latestResult ?? "");
+    this.settle(q, o, run, snapshot.latestResult ?? "");
     this.publish(q, this.db.objective(o.id));
   }
   private observe(run: SupervisedRun, s: SessionSnapshot): SupervisedRun {
@@ -389,7 +734,7 @@ export class Supervisor {
     if (!run.reminder && (compacted || run.turnIds.length - run.remindedTurns >= 15)) {
       run = {
         ...run, remindedTurns: run.turnIds.length, compactionId: s.compactionId ?? run.compactionId,
-        reminder: { id: `msg_${randomUUID().replaceAll("-", "")}`, text: protocolPrompt("executing", q, o) },
+        reminder: { id: `msg_${randomUUID().replaceAll("-", "")}`, text: o.plan ? stagedPrompt("executing", q, o) : protocolPrompt("executing", q, o) },
       };
       this.saveRun(o.id, run); // durable before the network call
     }
@@ -402,7 +747,7 @@ export class Supervisor {
       this.db.update(o.id, { checkpoint: this.checkpoint(current, compacted ? "Contexto restaurado após compactação." : "Alerta de contexto ≥75%.") });
     }
   }
-  private async settle(q: SupervisedQueue, o: SupervisedObjective, run: SupervisedRun, result: string) {
+  private settle(q: SupervisedQueue, o: SupervisedObjective, run: SupervisedRun, result: string) {
     if (!this.canCall(q, o)) return;
     if (run.role === "executing") {
       o = this.db.update(o.id, { memory: redact(result).slice(-30_000) });
@@ -416,6 +761,9 @@ export class Supervisor {
         this.db.update(o.id, { microtasks: remaining, reason: `${o.microtasks[0]} entregue para revisão. Restam ${remaining.length} microtarefas.` });
         if (remaining.length) return;
       }
+      if (run.stageId) this.db.updateStage(o.id, run.stageId, {}, {
+        from: "executing", to: "validating", planVersion: run.planVersion!, reason: "Auditoria solicitada",
+      });
       this.db.update(o.id, { phase: "testing", testCursor: 0, reason: "Executora solicitou auditoria; validando evidências reais." });
       return;
     }
@@ -425,32 +773,60 @@ export class Supervisor {
         if (plan.ambiguity) { this.pause(q, o, plan.ambiguity, "blocked"); return; }
         const requirements = addRequirements(o, plan.requirements, q);
         if (q.rigorous && run.role === "planning") {
-          this.db.update(o.id, { requirements, phase: "secondPlan", reason: "Primeiro plano salvo. Extraindo segundo plano sem acesso ao primeiro." });
+          this.db.update(o.id, { requirements, missingTest: undefined, phase: "secondPlan", reason: "Primeiro plano salvo. Extraindo segundo plano sem acesso ao primeiro." });
           return;
         }
-        this.db.update(o.id, { requirements, phase: "coverage", reason: "Checklist extraído; segunda leitura independente." });
+        this.db.update(o.id, { requirements, missingTest: undefined, phase: "coverage", reason: "Checklist extraído; segunda leitura independente." });
         return;
       }
-      const review = parseReply(result, reviewSchema);
+      if (run.review && run.revision === revision(q.workspace).hash) {
+        const request = parseReply(result, z.union([pageRequest, reviewSchema])).needsPages;
+        if (request) {
+          const progress = requestProgress(request, this.db.delivery(run.promptId), run.review, reviewLimit(q, o, "maxEvidenceCollections"));
+          if (progress.pause && !run.stageId) { this.pause(q, o, contextLimit); return; }
+          const done = o.runs.find(r => r.id === run.id)!;
+          this.saveRun(o.id, { ...done, review: { ...run.review, indexOffset: progress.indexOffset,
+            needsPages: progress.indexOffset ? run.review.requestedPages ?? [] : request,
+            rounds: progress.rounds, noGain: progress.noGain } });
+          if (run.stageId) applyDecision(this.db, q, this.db.objective(o.id), "pages", "Nova coleta: leitura complementar na mesma revisão.", progress);
+          else this.db.update(o.id, { reason: "Leitura complementar solicitada na mesma revisão." });
+          return;
+        }
+      }
+      if (run.stageId) {
+        settleStageReview(this.db, q, o, run, result);
+        return;
+      }
+      const coverage = q.staged ? parseReply(result, coverageSchema) : undefined;
+      const review = coverage ?? parseReply(result, reviewSchema);
       if (review.ambiguity) { this.pause(q, o, review.ambiguity, "blocked"); return; }
       if (run.role === "coverage") {
+        if (o.missingTest && !review.omissions.length) throw new MissingConfiguration(o.missingTest);
         if (review.verdicts.length) throw new Error("Conferência inicial não pode aprovar execução inexistente.");
         if (review.omissions.length) {
           const requirements = addRequirements(o, review.omissions, q);
-          this.db.update(o.id, { requirements, reason: "Omissões recuperadas; conferindo cobertura novamente." });
+          this.db.update(o.id, { requirements, missingTest: undefined, reason: "Omissões recuperadas; conferindo cobertura novamente." });
           this.noProgress(q, this.db.objective(o.id), "Conferência de cobertura encontrou omissões.");
+        } else if (q.staged) {
+          if (!coverage?.stages) throw new Error("Plano de etapas ausente.");
+          this.db.savePlan(o.id, coveragePlan(q, o, coverage.stages));
         } else this.db.update(o.id, { phase: "executing", microtasks: pendingTasks(q, o.requirements), noProgress: 0, reason: "Cobertura conferida. Executando pendências." });
         return;
       }
       const current = revision(q.workspace);
       if (current.hash !== o.revision) {
+        if (q.staged && o.finalAudit) {
+          reconcileChanges(this.db, o, current);
+          invalidateFinalAudit(this.db, this.db.objective(o.id), "Revisão mudou enquanto a auditoria final estava em andamento; etapas reabertas.");
+          return;
+        }
         this.db.update(o.id, { phase: "testing", testCursor: 0, evidence: o.evidence.map(e => ({ ...e, valid: false })), reason: "Código mudou durante auditoria; parecer descartado." });
         return;
       }
       if (run.role === "peer" || run.role === "lead") {
         const item = o.requirements.find(r => r.id === o.microtasks?.[0]);
         if (!item || !q.dualReview || review.omissions.length) throw new Error("Parecer fora da microtarefa ativa.");
-        const { sources } = auditSources(q.workspace, current, o.baseline);
+        const sources = this.db.delivery(run.promptId);
         const { audit } = decideAudit({ ...o, requirements: [item] }, review, current, sources, run.sessionId);
         if (revision(q.workspace).hash !== current.hash) {
           this.db.update(o.id, { phase: "testing", peerVote: undefined, testCursor: 0, reason: "Revisão mudou; repetindo a dupla." });
@@ -489,8 +865,7 @@ export class Supervisor {
           return;
         }
       }
-      const captured = auditSources(q.workspace, current, o.baseline);
-      const { audit, requirements } = decideAudit(o, review, current, captured.sources, run.sessionId);
+      const { audit, requirements } = decideAudit(o, review, current, this.db.delivery(run.promptId), run.sessionId);
       if (q.commands.some(command => !o.evidence.some(e => e.commandId === command.id && e.valid && e.revision === current.hash && e.afterRevision === current.hash))) {
         audit.decision = "correct";
         audit.reason = "Há comandos obrigatórios sem resultados válidos na revisão atual.";
@@ -501,6 +876,19 @@ export class Supervisor {
       this.store.transaction(() => {
         const latest = this.db.objective(o.id);
         if (!this.canCall(q, latest)) return;
+        if (q.staged && (run.role === "auditing" || run.role === "blind")) {
+          if (!latest.finalAudit) {
+            const reason = "Auditoria staged sem checkpoint final válido; conclusão bloqueada.";
+            this.db.update(o.id, { status: "paused", phase: "executing", reason });
+            this.db.saveQueue({ ...this.db.queue(q.id), status: "paused", reason });
+            this.db.release(q, this.db.objective(o.id));
+            return;
+          }
+          if (!latest.stages?.every(s => s.status === "approved")) {
+            invalidateFinalAudit(this.db, latest, "Etapas reabertas antes do aceite final; retomando o DAG.");
+            return;
+          }
+        }
         if (q.rigorous && run.role === "auditing" && audit.decision === "completed") {
           audit.decision = "technical";
           audit.reason = "Parecer técnico favorável. Aguardando revisão às cegas.";
@@ -526,6 +914,40 @@ export class Supervisor {
               ?? merged.find(r => r.kind !== "option");
             if (target) tasks.push(target.id);
           }
+          if (q.staged && updated.finalAudit) {
+            const pendingIds = merged.filter(r => r.kind !== "option" && r.status !== "validated").map(r => r.id);
+            const roots = updated.stages!.filter(stage => stage.requirementIds.some(id => pendingIds.includes(id))
+              || q.commands.some(command => updated.plan!.graph.stages.find(item => item.id === stage.id)!.commands.includes(command.id)
+                && updated.evidence.some(e => e.commandId === command.id && (!e.valid || e.revision !== current.hash))))
+              .map(stage => stage.id);
+            const affected = new Set(roots.length ? roots : updated.stages!.map(stage => stage.id));
+            for (const stage of updated.stages!) {
+              if (stage.dependsOn.some(dep => affected.has(dep))) affected.add(stage.id);
+            }
+            for (const stage of updated.stages!) {
+              if (!affected.has(stage.id)) continue;
+              stage.revalidate = true;
+              stage.evidenceIds = [];
+              stage.retryCommands = undefined;
+              this.db.transition(updated, stage, "ready", "Auditoria final reprovada; revalidação direcionada.");
+            }
+            for (const stage of updated.stages!) {
+              if (stage.dependsOn.some(dep => affected.has(dep))) {
+                stage.revalidate = true;
+                stage.evidenceIds = [];
+                this.db.transition(updated, stage, "waiting", "Dependência reaberta pela auditoria final.");
+              }
+            }
+            updated.finalAudit = false;
+            updated.activeStageId = undefined;
+            updated.phase = "executing";
+            updated.progressKey = key;
+            updated.noProgress = noProgress;
+            updated.corrections = corrections;
+            updated.reason = `Auditoria final devolveu as etapas: ${[...affected].join(", ")}.`;
+            this.db.save(updated);
+            return;
+          }
           const corrected = this.db.update(o.id, { progressKey: key, noProgress, corrections, phase: "executing", microtasks: tasks });
           if ((corrected.limits.maxCorrections > 0 && corrections > corrected.limits.maxCorrections)
             || (corrected.limits.maxNoProgress > 0 && noProgress >= corrected.limits.maxNoProgress)) {
@@ -535,6 +957,21 @@ export class Supervisor {
       });
     } catch (error) {
       const reason = redact(error instanceof Error ? error.message : "Parecer inválido.");
+      if (error instanceof MissingConfiguration) {
+        o.missingTest = error.requirement;
+        applyDecision(this.db, q, o, "configuration", q.staged
+          ? `Aguardando configuração. Cadastre em commands[] o id=${error.requirement.commandId || "<ID>"}, command e parser; confira os casos nomeados.`
+          : reason);
+        return;
+      }
+      if (run.stageId && (run.role === "peer" || run.role === "lead")) {
+        const latest = this.db.objective(o.id);
+        const stage = activeStage(latest)!;
+        this.db.recordVote(o.id, stage.id, run.planVersion!, { id: run.id, role: run.role, revision: run.revision!,
+          sessionId: run.sessionId, at: Date.now(), verdict: "invalid", justification: reason });
+        applyDecision(this.db, q, this.db.objective(o.id), "invalid", `Parecer inválido: ${reason}`);
+        return;
+      }
       const audit = { id: randomUUID(), sessionId: run.sessionId, at: Date.now(), revision: o.revision ?? "", omissions: [], verdicts: [], decision: "invalid" as const, reason };
       this.db.update(o.id, { audits: [...this.db.objective(o.id).audits, audit] });
       this.noProgress(q, this.db.objective(o.id), `Resposta inválida/incompleta: ${reason}`);
@@ -549,11 +986,50 @@ export class Supervisor {
       return;
     }
     const current = revision(q.workspace);
+    if (q.staged && o.finalAudit && current.hash !== o.revision) {
+      reconcileChanges(this.db, o, current);
+      invalidateFinalAudit(this.db, this.db.objective(o.id),
+        "Revisão mudou durante a suíte global; auditoria final invalidada e etapas reabertas.");
+      return;
+    }
     const micro = q.dualReview && o.microtasks?.[0];
     const item = micro && o.requirements.find(r => r.id === micro);
-    const commands = item ? q.commands.filter(c => item.verification === "test" && c.id === item.testCommandId) : q.commands;
-    if (o.testCursor === 0) o = this.db.update(o.id, { peerVote: undefined, revision: current.hash, evidence: o.evidence.map(e => ({ ...e, valid: false })) });
+    const stage = activeStage(o);
+    if (stage) {
+      reconcileChanges(this.db, o, current);
+      if (activeStage(o) !== stage) return;
+      if (stage.revision !== current.hash) {
+        stage.retryCommands = undefined;
+        stage.counters.noGain = 0;
+      }
+    }
+    const planned = o.plan?.graph.stages.find(s => s.id === stage?.id);
+    const commands = planned ? q.commands.filter(c => (stage?.retryCommands ?? planned.commands).includes(c.id))
+      : item ? q.commands.filter(c => item.verification === "test" && c.id === item.testCommandId) : q.commands;
+      if (o.plan && ((!stage && !o.finalAudit) || (stage && !planned) || !this.canCall(q, o))) return;
+    if (stage && !o.testCursor) {
+      stage.revision = current.hash;
+      stage.evidenceIds = stage.retryCommands ? stageEvidence(o, stage).filter(e => !stage.retryCommands!.includes(e.commandId)
+        && e.revision === current.hash && e.afterRevision === current.hash).map(e => e.id) : [];
+      if (!stage.retryCommands) stage.counters.evidenceCollections++;
+      if (stage.status !== "validating") this.db.transition(o, stage, "validating", "Repetição de validação");
+      this.db.save(o);
+    }
+    if (o.testCursor === 0) o = this.db.update(o.id, { peerVote: undefined, revision: current.hash,
+      evidence: o.evidence.map(e => stage && (stage.id !== e.stageId || stage.evidenceIds?.includes(e.id)) ? e : { ...e, valid: false }) });
     if (o.testCursor >= commands.length) {
+      if (stage) {
+        if (o.revision !== current.hash) {
+          this.db.update(o.id, { testCursor: 0, reason: "Revisão mudou; repetindo testes." });
+          this.noProgress(q, this.db.objective(o.id), "Revisão instável durante testes.");
+          return;
+        }
+        if (collectMissingProof(this.db, q, o)) return;
+        activeStage(o)!.retryCommands = undefined;
+        this.db.transition(o, activeStage(o)!, "reviewing", "Revisão independente");
+        this.db.save({ ...o, phase: "peer" });
+        return;
+      }
       if (micro) {
         this.db.update(o.id, { phase: "peer", reason: "Revisando " + micro + " antes de avançar." });
         return;
@@ -568,10 +1044,12 @@ export class Supervisor {
     }
     const command = commands[o.testCursor];
     const evidence: Evidence = {
+      stageId: stage?.id,
       id: randomUUID(), commandId: command.id, command: command.command, startedAt: Date.now(),
       revision: current.hash, exitCode: null, cases: [], output: "", valid: false, reason: "Teste em execução.",
     };
-    this.db.update(o.id, { evidence: [...o.evidence, evidence] });
+    if (stage) (activeStage(o)!.evidenceIds ??= []).push(evidence.id);
+    this.db.save({ ...o, evidence: [...o.evidence, evidence] });
     const controller = new AbortController();
     const timer = setInterval(() => {
       const current = this.db.objective(o.id);
@@ -579,14 +1057,15 @@ export class Supervisor {
       if (limit && !current.stopRequested) this.db.update(o.id, { stopRequested: "paused", reason: limit });
       if (limit || current.stopRequested || this.store.paused || this.db.queue(q.id).status === "paused") controller.abort();
     }, 250);
-    const promise = this.runner(command.command, q.workspace, controller.signal).then(result => {
+    const promise = this.runner(command.command, q.workspace, controller.signal, command.parser).then(result => {
       const after = revision(q.workspace);
       const latest = this.db.objective(o.id);
-      const cases = parseCases(result.output, command.parser);
-      const valid = result.ok && result.exitCode === 0 && !controller.signal.aborted && !latest.stopRequested
+      const cases = result.cases ?? parseCases(result.output, command.parser);
+      const valid = result.ok && !result.casesTruncated && result.exitCode === 0 && !controller.signal.aborted && !latest.stopRequested
         && after.hash === evidence.revision && cases.some(c => c.status === "passed") && !cases.some(c => c.status === "failed");
       const completed = { ...evidence, endedAt: Date.now(), afterRevision: after.hash, exitCode: result.exitCode ?? null,
-        cases, output: redact(result.output), valid,
+        cases, output: redact(result.output), valid, durationMs: result.durationMs ?? Date.now() - evidence.startedAt,
+        casesTruncated: result.casesTruncated,
         reason: valid ? "Comando executado pelo backend; casos individuais serão conferidos na auditoria."
           : !cases.length ? "Nenhum caso reconhecido; saída zero não comprova teste." : cases.every(c => c.status === "skipped") ? "Todos os casos foram ignorados."
           : "Teste falhou, foi interrompido ou a revisão mudou.",
@@ -605,18 +1084,40 @@ export class Supervisor {
   private async stop(q: SupervisedQueue, o: SupervisedObjective) {
     const job = this.testJobs.get(o.id);
     if (job) { job.controller.abort(); return; }
-    const run = o.runs.at(-1);
-    if (run && run.dispatch !== "done") {
+    if (o.reviewPair) {
+      const results: SessionSnapshot[] = [];
+      for (const member of this.pairRuns(o)) {
+        const task = this.task(q, o, member);
+        let snapshot = await this.adapter.inspect(task);
+        if (snapshot.active) {
+          await this.adapter.interrupt(task);
+          snapshot = await this.adapter.inspect(task);
+          if (snapshot.active) return;
+        }
+        results.push(snapshot);
+      }
+      this.store.transaction(() => this.closePair(this.db.objective(o.id), results, true));
+    }
+    const run = this.db.objective(o.id).runs.at(-1);
+    if (run && run.dispatch !== "done" && !(run.stageId && run.dispatch === "prepared")) {
       const task = this.task(q, o, run);
       await this.adapter.interrupt(task);
       const snapshot = await this.adapter.inspect(task);
       if (snapshot.active) return;
-      this.saveRun(o.id, { ...this.observe(run, snapshot), dispatch: "done", result: redact(snapshot.latestResult ?? "") });
+      const preserve = run.stageId && o.stopRequested !== "cancelled" && (!snapshot.promptReceived || snapshot.outcome === "succeeded");
+      this.saveRun(o.id, { ...this.observe(run, snapshot), dispatch: preserve ? run.dispatch : "done",
+        ...(run.stageId && snapshot.outcome === "interrupted" ? { interrupted: true } : {}),
+        result: redact(snapshot.latestResult ?? "") });
     }
+    if (run?.stageId) this.db.finishReservation(o.id, run.id);
     const current = this.db.objective(o.id);
     const status = current.stopRequested === "cancelled" ? "cancelled" : "paused";
-    this.db.update(o.id, { status, stopRequested: null });
-    this.db.saveQueue({ ...this.db.queue(q.id), status: "paused", reason: current.reason });
+    const finish = () => {
+      this.stopStages(q, this.db.update(o.id, { status, stopRequested: null }));
+      this.db.saveQueue({ ...this.db.queue(q.id), status: "paused", reason: current.reason });
+    };
+    if (q.staged) this.store.transaction(finish);
+    else finish();
     this.publish(q, this.db.objective(o.id));
   }
   async shutdown() {

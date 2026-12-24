@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { redact, revision } from "./supervised-files";
-import { buildVerifierPrompt, parseVerifierReply, validateReferences, type VerifierBundle } from "./verifier";
+import { buildVerifierPrompt, parseVerifierReply, validateReferences, verifierEvidence, type VerifierBundle } from "./verifier";
+import { citedPage, contextLimit, requestProgress } from "./etapas-evidence";
+import { completionSignal, reviewDiffs } from "./opencode-public";
 import type { Adapter, SessionSnapshot } from "./adapter";
 import { Store } from "./store";
-import { validate } from "./validator";
+import { validate, type ValidationResult } from "./validator";
 import { resolveWorkspace } from "./workspace";
 import type { Mode, Task, TaskLimits, TaskSelection } from "../shared/types";
 import { selectionEditSchema, type SelectionEdit } from "./selection";
 import { ConfigurationError, HttpError } from "./errors";
-import { completionSignal } from "./opencode-public";
 import { discoverValidationCommand } from "./validation-discovery";
 import { Supervisor } from "./supervisor";
 
@@ -227,7 +228,7 @@ export class Scheduler {
     if (task.status === "cancelled" || (task.status === "completed" && !task.instructionsReady)) throw new HttpError(409, "A tarefa já foi encerrada.");
     const updated = this.store.transaction(() => {
       const next = this.store.update(id, limits);
-      this.store.event(id, `Limites atualizados pelo usuário (0 = ilimitado): ${Object.entries(limits).map(([key, value]) => `${key}=${value}`).join(", ")}. Consumo e sessão preservados.`);
+      this.store.event(id, `Limites atualizados pelo usuário (0 = padrão para coletas, pareceres e transporte; demais ilimitados): ${Object.entries(limits).map(([key, value]) => `${key}=${value}`).join(", ")}. Consumo e sessão preservados.`);
       return next;
     });
     const controller = this.validations.get(id);
@@ -380,7 +381,7 @@ export class Scheduler {
           startedAt: Date.now(), lastActivityAt: Date.now(),
           tokens, costUsd, nextAttemptAt: null,
           ...(!current.verifier?.verdict ? { verifier: undefined } : {}),
-          recoverable: false,
+          recoverable: false, confirmationPending: false,
         });
         this.store.event(id, longRunning
           ? "Retomada de longa duração autorizada: mais 8h na mesma sessão, sem teto de tokens, até 100 novos ciclos; limite de custo e consumo preservados."
@@ -428,7 +429,7 @@ export class Scheduler {
         status: "pending", sessionId: null, promptId: null, dispatch: "prepared",
         verifier: undefined, verifierUsage: undefined,
         startedAt: null, lastActivityAt: null, activityKey: "", tokens: 0, costUsd: 0,
-        result: "", validationOutput: "", stopRequested: null, recoverable: false,
+        result: "", validationOutput: "", stopRequested: null, recoverable: false, confirmationPending: false,
         instructionDispatch: undefined, instructionAwaitingActivity: false,
         retryContext: this.retryContext(task),
         nextAttemptAt: delayMs > 0 ? Date.now() + delayMs : null,
@@ -540,6 +541,7 @@ export class Scheduler {
       // voltam para a fila sozinhas na autonomia total.
       for (const task of this.store.list()) {
         if (task.status === "paused" && task.recoverable && this.full(task)
+          && !task.confirmationPending
           && (task.maxAttempts === 0 || task.attempt < task.maxAttempts)) {
           this.prepareRetry(task, 0);
           this.store.event(task.id, "Autonomia total: tarefa recuperada automaticamente e recolocada na fila.", "warning");
@@ -760,7 +762,7 @@ export class Scheduler {
         });
         return;
       }
-      task = this.store.update(task.id, { result: snapshot.result || task.result });
+      task = this.store.update(task.id, { result: snapshot.latestResult ?? snapshot.result });
       if (this.mode !== "demo") {
         // Sem comando configurado, a autonomia descobre o teste do projeto.
         const command = task.validationCommand
@@ -782,7 +784,7 @@ export class Scheduler {
           return;
         }
       }
-      this.maybeVerifyThenComplete(task, this.mode === "demo" ? "Simulação concluída; nenhum teste foi executado." : "Sessão concluída; sem validação determinística configurada.");
+      await this.maybeVerifyThenComplete(task, this.mode === "demo" ? "Simulação concluída; nenhum teste foi executado." : "Sessão concluída; sem validação determinística configurada.");
     } catch {
       if (this.interrupting) {
         this.interrupting = false;
@@ -831,14 +833,23 @@ export class Scheduler {
     });
   }
 
-  private maybeVerifyThenComplete(task: Task, reason: string, validationOutput = task.validationOutput) {
+  private async maybeVerifyThenComplete(task: Task, reason: string, validationOutput = task.validationOutput, summary?: ValidationResult) {
+    if (this.mode !== "demo" && completionSignal(task.result) !== "done") {
+      const current = this.store.update(task.id, { validationOutput });
+      if (await this.sendCycle(current, "confirmação de conclusão",
+        `${reason} Resuma as provas da entrega. Se concluiu, escreva AUTOPILOT_DONE sozinho na última linha; se faltar trabalho, AUTOPILOT_CONTINUE.`)) return;
+      const why = "Sem AUTOPILOT_DONE na última linha; confirmação indisponível ou ciclos esgotados. Confira as provas, ajuste os ciclos e retome a sessão.";
+      this.store.update(task.id, { status: "paused", recoverable: true, confirmationPending: true, reason: why });
+      this.store.event(task.id, why, "warning");
+      return;
+    }
     if (this.mode === "demo" || !task.verifierModel) return this.completeStage(task, reason, validationOutput);
     const prepared = this.prepareVerifier(task, validationOutput);
     // Validation has released its slot; verification inherits the same deadline and stop handling.
     const controller = new AbortController();
     this.validations.set(task.id, controller);
     this.armValidationTimeout(prepared, controller);
-    const job = this.verify(prepared, reason, controller.signal).finally(() => {
+    const job = this.verify(prepared, reason, controller.signal, summary).finally(() => {
       clearTimeout(this.validationTimers.get(task.id));
       this.validationTimers.delete(task.id);
       this.validations.delete(task.id);
@@ -885,7 +896,7 @@ export class Scheduler {
     }
   }
 
-  private async verify(task: Task, completionReason: string, signal: AbortSignal) {
+  private async verify(task: Task, completionReason: string, signal: AbortSignal, summary?: ValidationResult) {
     const { id } = task;
     const check = () => {
       const current = this.store.get(id);
@@ -918,34 +929,70 @@ export class Scheduler {
       check();
       const hash = revision(workspace).hash;
       transport = true;
-      const detail = await this.adapter.sessionDetail?.(task);
+      let errors = 0;
+      // Retry reads and creation with the same session ID. A send with uncertain
+      // delivery is never blindly replayed.
+      const retryRead = async <T>(read: () => Promise<T>) => {
+        for (;;) {
+          check();
+          try { return await read(); } catch (error) {
+            check();
+            if (error instanceof ConfigurationError || ++errors >= (task.maxTransportErrors || 3)) throw error;
+            this.store.event(id, `Erro de transporte do verificador; nova tentativa ${errors + 1}.`, "warning");
+          }
+        }
+      };
+      const detail = this.adapter.sessionDetail ? await retryRead(() => this.adapter.sessionDetail!(task)) : undefined;
       const bundle: VerifierBundle = {
         objective: objective(task), instructions: task.instructionsMarkdown ?? "", result: task.result,
         validationCommand: task.validationCommand, validationOutput: task.validationOutput,
-        diffs: detail?.diffs ?? [], diffsTruncated: detail?.diffsTruncated ?? true, revision: hash,
+        validationSummary: summary,
+        diffs: detail?.diffs ?? [], diffsTruncated: detail?.diffsTruncated ?? false,
+        diffsUnavailable: !detail?.diffs || (!detail.diffs.length && !detail.messages?.length),
+        evidenceExclusions: task.evidenceExclusions, revision: hash,
       };
-      const prompt = buildVerifierPrompt(bundle);
+      let progress = { rounds: 0, noGain: 0 };
+      let invalid = 0;
       if (!this.adapter.sendText) throw new ConfigurationError("Adaptador sem suporte ao verificador.");
       for (;;) {
         check();
+        const delivery = verifierEvidence(bundle);
+        const prompt = buildVerifierPrompt(bundle, delivery);
         transport = true;
         const session = this.verifierSession(task);
-        const state = task.verifier!;
-        await this.adapter.create(session, { readOnly: true });
+        const state = { ...task.verifier!, evidence: { revision: hash,
+          pending: delivery.counts.pending, waived: delivery.counts.waived,
+          exclusions: delivery.omissions.filter(o => o.source === "config").map(o => ({ path: o.path, source: "config" as const })),
+        } };
+        await retryRead(() => this.adapter.create(session, { readOnly: true }));
         check();
         this.store.update(id, { verifier: { ...state, dispatch: "sending" } });
         await this.adapter.sendText(session, prompt);
         check();
         this.store.update(id, { verifier: { ...state, dispatch: "sent" } });
-        const reply = await this.pollVerifier(session, signal, check);
+        const reply = await retryRead(() => this.pollVerifier(session, signal, check));
         transport = false;
-        let verdict: ReturnType<typeof parseVerifierReply> | undefined;
+        let verdict: ReturnType<typeof validateReferences> | undefined;
+        let needsPages: string[] | undefined;
         try {
-          verdict = validateReferences(parseVerifierReply(reply), bundle);
+          const parsed = parseVerifierReply(reply);
+          if (parsed.needsPages) needsPages = parsed.needsPages;
+          else if ("approved" in parsed) verdict = validateReferences(parsed, bundle, delivery);
         } catch { /* Invalid replies never authorize completion or executor actions. */ }
         failure = "O projeto mudou ou não pôde ser conferido durante a verificação.";
         if (revision(workspace).hash !== hash) throw new Error(failure);
         const current = check();
+        if (needsPages) {
+          try {
+            const next = requestProgress(needsPages, delivery, progress, task.maxEvidenceCollections);
+            if (next.pause) return pause(contextLimit);
+            progress = next;
+            bundle.indexOffset = next.indexOffset;
+            if (!next.indexOffset) bundle.needsPages = needsPages;
+          } catch { return pause("Página solicitada fora do índice da revisão."); }
+          task = this.prepareVerifier(current, current.validationOutput);
+          continue;
+        }
         const outcome = verdict ? verdict.approved ? "approved" : "rejected" : "invalid";
         const explanation = verdict ? redact(verdict.justification) : "Resposta ou referências inválidas.";
         const settled = this.store.transaction(() => {
@@ -961,7 +1008,7 @@ export class Scheduler {
           return updated;
         });
         if (!verdict) {
-          if (state.rounds >= 3) return pause(`Verificador não produziu veredito válido após ${state.rounds} rodadas.`);
+          if (++invalid >= (task.maxInvalidReviews || 3)) return pause(`Verificador não produziu veredito válido após ${invalid} respostas inválidas.`);
           task = this.prepareVerifier(settled, task.validationOutput);
           continue;
         }
@@ -969,8 +1016,18 @@ export class Scheduler {
         clearTimeout(this.validationTimers.get(id));
         this.validations.delete(id);
         this.store.update(id, { instructionAwaitingActivity: true });
-        const sent = await this.sendCycle(settled, "reparo após reprovação do verificador",
-          `O verificador independente reprovou a entrega: ${explanation}\nLacunas:\n${redact(verdict.gaps.join("\n"))}\n\nObjetivo: ${objective(task)}\nInstruções: ${task.instructionsMarkdown ?? ""}\nCorrija e valide dentro dos limites originais. Termine com AUTOPILOT_DONE somente ao concluir ou AUTOPILOT_CONTINUE se houver pendências.`);
+        const refs = verdict.references.map(ref => {
+          const page = citedPage(ref, delivery.pages, hash, false);
+          return page ? `${ref.path} #${page.id}` : ref.path;
+        });
+        const changes = (reviewDiffs(bundle.diffs) ?? detail?.diffs ?? []).map(d =>
+          `${d.file} (${d.status}, +${d.additions}/-${d.deletions})`).join(", ");
+        const sent = await this.sendCycle(settled, "reparo após reprovação do verificador", redact([
+          "Pendências do verificador:", ...[explanation, ...verdict.gaps].map((gap, i) => `${i + 1}. ${gap}`),
+          `Mudanças na revisão ${hash}: ${changes.slice(0, 3000) || "sem patches disponíveis"}${changes.length > 3000 ? " [truncado]" : ""}`,
+          `Referências: ${refs.join(", ") || delivery.pages.slice(0, 8).map(p => `${p.path} #${p.id}`).join(", ")}`,
+          "Corrija e valide dentro dos limites originais. Termine com AUTOPILOT_DONE somente ao concluir ou AUTOPILOT_CONTINUE se houver pendências.",
+        ].join("\n")));
         if (!sent) return pause("Verificador reprovou e não há ciclos disponíveis.");
         return;
       }
@@ -981,7 +1038,7 @@ export class Scheduler {
         return pause(current.reason === "Interrupção solicitada; aguardando confirmação." ? "Verificação interrompida." : current.reason);
       }
       if (error instanceof ConfigurationError) return pause(error.message);
-      pause(transport ? "Falha de comunicação com o verificador." : failure, transport && this.full(current));
+      pause(transport ? "Falha de comunicação com o verificador. Confira a sessão de revisão antes de retomar." : failure);
     }
   }
 
@@ -1004,6 +1061,9 @@ export class Scheduler {
     this.validations.set(task.id, controller);
     this.armValidationTimeout(task, controller);
     const job = validate(task.validationCommand, workspace, controller.signal).then(async result => {
+      const { output: _output, ...summary } = result;
+      this.store.recordReport(task.id, { kind: "validation", at: Date.now(), attempt: task.attempt,
+        command: task.validationCommand, result: summary });
       clearTimeout(this.validationTimers.get(task.id));
       this.validationTimers.delete(task.id);
       this.validations.delete(task.id);
@@ -1029,7 +1089,7 @@ export class Scheduler {
       }
       const settled = this.store.get(task.id);
       if (!settled.stopRequested && result.ok) {
-        this.maybeVerifyThenComplete(settled, "Validação aprovada.", result.output);
+        await this.maybeVerifyThenComplete(settled, "Validação aprovada.", result.output, result);
         return;
       }
       this.store.transaction(() => {

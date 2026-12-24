@@ -103,6 +103,7 @@ Por padrão, as tarefas só aceitam pastas existentes dentro de `WORKSPACE_ROOT`
 - **Retomar por 8h:** no detalhe de uma tarefa pausada, continua na mesma sessão, com mais 8h e até 100 novos ciclos, sem teto de tokens. Preserva histórico, tentativa e consumo acumulado; não aumenta nem zera o limite de custo. Exige fila livre e interrupção confirmada. O trabalho termina quando o objetivo for concluído, mesmo antes das 8h.
 - `maxCycles` controla continuações/reparos separadamente de `maxAttempts` (novas sessões). Registros antigos sem `maxCycles` conservam o limite anterior. Esgotar ciclos com `AUTOPILOT_CONTINUE` pausa com motivo explícito, em vez de declarar conclusão.
 - **Etapas em sequência:** abra uma tarefa e clique em **Adicionar próxima etapa (.md ou texto)**. Anexe o segundo arquivo ou descreva o próximo objetivo. A etapa é salva na fila com `dependsOnTaskId` e só inicia após a anterior concluir com sucesso, inclusive sua validação. É possível cadastrar enquanto a primeira trabalha ou depois de concluída; repita na segunda para encadear a terceira. Falha/pausa/cancelamento da anterior mantém a seguinte aguardando, sem bloquear tarefas independentes. Cada etapa usa uma nova sessão com o resultado público da anterior como contexto, no projeto preselecionado, e possui orçamento próprio.
+- **Por etapas (fila supervisionada):** selecione essa opção para cadastrar um único Markdown como objetivo e iniciar planejamento rigoroso com dupla revisão independente por entrega. O backend valida o DAG, executa comandos cadastrados e só libera dependentes depois de provas e votos válidos na mesma revisão. A pausa para conferir o plano é opcional. Depois das etapas, use **Executar auditoria final**; o próximo arquivo só pode avançar depois da suíte global e das auditorias independentes.
 - Validação via comando configurado ou **descoberto no workspace**, com código de saída, saída limitada a 64 KB e interrupção da árvore de processos.
 - Exportação de resultado e evidências em Markdown.
 - No modo supervisionado, pedidos de permissão são autorizados uma vez ou rejeitados pelo painel e formulários são respondidos no OpenCode.
@@ -194,6 +195,8 @@ scripts/         # diagnóstico da integração
 
 ### API local
 
+Ao criar uma tarefa (`POST /api/tasks`) ou uma fila (`POST /api/supervised/queues`), o operador pode informar `evidenceExclusions?: string[]`, por exemplo `"evidenceExclusions": [".env", "assets/logo.bin"]`. São até 100 caminhos relativos exatos, sem expansão de padrões. Cada dispensa de arquivo alterado fica registrada com `source: "config"` e entra na contagem `waived`. Sem dispensa, uma alteração sensível, binária, vazia ou sem fonte legível deixa evidência pendente e impede a aprovação. A dispensa não libera a leitura de segredos. O revisor só pode solicitar IDs do índice entregue.
+
 | Método | Rota | Finalidade |
 |---|---|---|
 | GET | `/api/state` | Estado atual |
@@ -215,6 +218,12 @@ Referências: [API V2](https://opencode.ai/docs/build/api), [cliente oficial](ht
 Decisões e fluxo de recuperação: [docs/architecture.md](docs/architecture.md).
 
 ### Planejamento, memória e comparação de filas supervisionadas
+
+**Diferença entre modos:** autonomia supervisionada numa tarefa clássica trata permissões/intervenções da sessão clássica. Uma fila supervisionada usa o motor de objetivos, checklist, testes e auditores. **Por etapas** é uma configuração dessa fila: um arquivo por objetivo e um DAG persistido dentro dele. Para parar de usar o modo novo, pause a fila; os registros permanecem no SQLite.
+
+Em Por etapas, cadastre comandos no formato `ID | parser | comando` (por exemplo, `regressao | tap | node --test --test-reporter=tap tests/*.test.js`). O parser precisa reconhecer casos nomeados; saída zero sem caso aprovado, casos ignorados ou casos esperados ausentes não aprovam. Corrija configuração pendente pela tela da etapa; use **Recoletar evidências** para repetir prova sem executar o escritor ou **Revalidar etapa** para repetir validação/revisão. Após queda, confira a causa e retome; auditoria final pausada deve ser repetida ou explicitamente reaberta para correção. Modelos são configurados por papel na fila. Troca ao vivo entre votos com provedor real não foi validada nesta missão.
+
+Exemplo importável: [examples/por-etapas-demo.md](examples/por-etapas-demo.md). Matriz T01–T26 e limitações: [docs/etapas-resultado.md](docs/etapas-resultado.md). Histórico: [docs/etapas-progresso.md](docs/etapas-progresso.md).
 
 Ao cadastrar uma fila, escolha os modelos de planejamento, execução e auditoria. Sem seleção explícita, o planejamento usa o auditor, que por sua vez herda o executor. A conferência de cobertura usa o auditor. As filas já cadastradas mantêm a seleção anterior.
 

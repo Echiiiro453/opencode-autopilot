@@ -137,6 +137,11 @@ export function permissionBelongsTo(permission: PermissionRequest, sessionID: st
   return String(permission.id) === requestID && String(permission.sessionID) === sessionID;
 }
 
+// Keep the transport's originals only while this exact projection is alive.
+// Neither serialization nor structuredClone can copy this private association.
+const originals = new WeakMap<object, FileDiffInfo[]>();
+export function reviewDiffs(views: object) { return originals.get(views); }
+
 export function projectDiffs(diffs: FileDiffInfo[]): DiffView[] {
   const views: DiffView[] = [];
   let budget = MAX_TOTAL_PATCH_TEXT;
@@ -152,6 +157,7 @@ export function projectDiffs(diffs: FileDiffInfo[]): DiffView[] {
       status: diff.status,
     });
   }
+  originals.set(views, diffs);
   return views;
 }
 
@@ -197,7 +203,7 @@ export function latestSessionError(messages: SessionMessageInfo[]): string | und
 export function completionSignal(result: string): "done" | "continue" | null {
   const tail = result.trimEnd().split(/\r?\n/).slice(-3).join("\n");
   if (/AUTOPILOT_CONTINUE\b/.test(tail)) return "continue";
-  if (/AUTOPILOT_DONE\b/.test(tail)) return "done";
+  if (result.split(/\r?\n/).findLast(line => !!line.trim()) === "AUTOPILOT_DONE") return "done";
   return null;
 }
 

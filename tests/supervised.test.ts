@@ -11,6 +11,7 @@ import { Store } from "../server/store";
 import { Supervisor } from "../server/supervisor";
 import { SupervisedStore, digest } from "../server/supervised-store";
 import { auditSources, backupProject, contained, restoreFile, revision } from "../server/supervised-files";
+import { changeSet, selectForReview } from "../server/etapas-evidence";
 import { parseCases, decideAudit, addRequirements, parseReply, planSchema } from "../server/supervised-protocol";
 import { telegramAlerts } from "../server/telegram";
 import { defaultSupervisedLimits, strategyMetrics, reportedUsage, type SupervisedQueue, type Requirement, type Evidence } from "../shared/supervised";
@@ -79,7 +80,8 @@ async function setup(t: TestContext, count = 1, realTests = false) {
     if (task.supervisionRole === "executing") return "Timeout corrigido.\nAUTOPILOT_AUDIT";
     return JSON.stringify({ omissions: [], ambiguity: "", verdicts: o.requirements.map(r => ({
       requirementId: r.id, approved: true, justification: "Contrato verificado no arquivo.", evidenceIds: o.evidence.filter(e => e.valid).map(e => e.id),
-      references: [{ path: "gateway.js", quote: 'export const timeout = "TIMEOUT";' }],
+      references: [{ path: "gateway.js", quote: 'export const timeout = "TIMEOUT";',
+        pageId: engine.db.delivery(task.promptId!).pages.find(p => p.path === "gateway.js")!.id }],
     })) });
   };
   t.after(async () => {
@@ -168,15 +170,18 @@ test("supervisionado: casos ignorados, zero casos, nomes errados e revisão velh
   const current = revision(s.workspace);
   const evidence: Evidence = { id: "ev", commandId: "synthetic", command: "node --test", startedAt: 1, endedAt: 2,
     revision: current.hash, afterRevision: current.hash, exitCode: 0, cases: [], output: "", valid: true, reason: "" };
+  const delivery = selectForReview({ changeSet: changeSet(current, current, s.workspace), requirements: [],
+    validationEvidence: [], document: "", budget: 20_000 });
   const reply = { omissions: [], ambiguity: "", verdicts: [{ requirementId: "R001", approved: true, justification: "Afirmação",
-    evidenceIds: ["ev"], references: [{ path: "gateway.js", quote: "TIMEOUT" }] }] };
+    evidenceIds: ["ev"], references: [{ path: "gateway.js", quote: "TIMEOUT",
+      pageId: delivery.pages.find(p => p.path === "gateway.js")!.id }] }] };
   for (const patch of [
     { cases: [] }, { cases: [{ name: "timeout", status: "skipped" as const }] },
     { cases: [{ name: "outro", status: "passed" as const }] },
     { cases: [{ name: "timeout", status: "passed" as const }], revision: "antiga" },
   ]) {
     assert.equal(decideAudit({ ...o, requirements: [requirement], evidence: [{ ...evidence, ...patch }] },
-      reply, current, { "gateway.js": "TIMEOUT" }, "audit").audit.decision, "correct");
+      reply, current, delivery, "audit").audit.decision, "correct");
   }
   assert.equal(parseCases("ok 1 - timeout # SKIP indisponível", "tap")[0].status, "skipped");
   assert.deepEqual(parseCases("0 tests passed", "vitest"), []);

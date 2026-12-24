@@ -5,8 +5,15 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { AuditEvent, Mode, Task } from "../shared/types";
 import { HttpError } from "./errors";
+import type { ValidationResult } from "./validator";
 
-export type NewTask = Pick<Task, "title" | "objective" | "instructionsMarkdown" | "instructionsFileName" | "sessionContext" | "sessionExportFileName" | "sessionExportTitle" | "dependsOnTaskId" | "workspace" | "priority" | "maxAttempts" | "maxCycles" | "maxRuntimeMinutes" | "idleTimeoutMinutes" | "maxTokens" | "maxCostUsd" | "validationCommand" | "model" | "agent" | "subagents" | "subagentModels" | "maxParallelSubagents" | "verifierModel" | "autonomy">;
+export type ReportEntry = { at: number; attempt: number } & (
+  { kind: "validation"; command: string; result: Omit<ValidationResult, "output"> } |
+  { kind: "pause" | "repair"; reason: string } |
+  { kind: "verification"; verdict: string; revision?: string; pending?: number; reason: string }
+);
+
+export type NewTask = Pick<Task, "title" | "objective" | "instructionsMarkdown" | "instructionsFileName" | "sessionContext" | "sessionExportFileName" | "sessionExportTitle" | "dependsOnTaskId" | "workspace" | "priority" | "maxAttempts" | "maxCycles" | "maxRuntimeMinutes" | "idleTimeoutMinutes" | "maxTokens" | "maxCostUsd" | "validationCommand" | "model" | "agent" | "subagents" | "subagentModels" | "maxParallelSubagents" | "verifierModel" | "autonomy" | "evidenceExclusions" | "maxEvidenceCollections" | "maxInvalidReviews" | "maxTransportErrors">;
 
 const finite = z.number().refine(Number.isFinite, "número inválido");
 const nullableFinite = finite.nullable().default(null);
@@ -59,7 +66,14 @@ const taskRecordSchema = z.object({
   subagentModels: z.array(z.object({ agent: z.string(), model: z.string() })).default([]),
   maxParallelSubagents: finite.default(3),
   verifierModel: z.string().optional(),
+  evidenceExclusions: z.array(z.string()).optional(),
+  confirmationPending: z.boolean().optional(),
+  maxEvidenceCollections: finite.optional(),
+  maxInvalidReviews: finite.optional(),
+  maxTransportErrors: finite.optional(),
   verifier: z.object({
+    evidence: z.object({ revision: z.string(), pending: finite, waived: finite,
+      exclusions: z.array(z.object({ path: z.string(), source: z.literal("config") })) }).optional(),
     sessionId: z.string(), promptId: z.string(), dispatch: z.enum(["prepared", "sending", "sent", "done"]),
     startedAt: z.number(), rounds: z.number(),
     verdict: z.enum(["approved", "rejected", "invalid", "error"]).optional(),
@@ -112,6 +126,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS attempts (
         task_id TEXT, attempt INTEGER, data TEXT, PRIMARY KEY(task_id, attempt)
       );
+      CREATE TABLE IF NOT EXISTS task_reports (task_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS task_reports_by_id ON task_reports(task_id);
     `);
   }
 
@@ -194,6 +210,7 @@ export class Store {
       sessionExportTitle: input.sessionExportTitle ?? "",
       maxParallelSubagents: input.maxParallelSubagents ?? 3,
       verifierModel: input.verifierModel,
+      evidenceExclusions: input.evidenceExclusions,
       retryContext: "", recoverable: false, spentTokens: 0, spentCostUsd: 0,
     };
     return this.transaction(() => {
@@ -209,9 +226,34 @@ export class Store {
       key !== "id" && !Object.is(current[key as keyof Task], value));
     if (!changes.length) return current;
     const task = { ...current, ...Object.fromEntries(changes), id, updatedAt: Date.now() };
-    this.db.prepare("UPDATE tasks SET data = ? WHERE id = ?").run(JSON.stringify(task), id);
-    this.notify();
-    return task;
+    const entries: ReportEntry[] = [];
+    const base = { at: task.updatedAt, attempt: task.attempt };
+    if (task.status === "paused" && current.status !== task.status) {
+      entries.push({ ...base, kind: "pause", reason: task.reason });
+    }
+    if (task.status === "running" && task.reason.startsWith("Autonomia total: reparo") && current.cycles !== task.cycles) {
+      entries.push({ ...base, kind: "repair", reason: task.reason });
+    }
+    const v = task.verifier;
+    if (v?.verdict && (current.verifier?.promptId !== v.promptId || current.verifier?.verdict !== v.verdict)) {
+      entries.push({ ...base, kind: "verification", verdict: v.verdict, reason: v.reason ?? "",
+        revision: v.evidence?.revision, pending: v.evidence?.pending });
+    }
+    const write = () => {
+      this.db.prepare("UPDATE tasks SET data = ? WHERE id = ?").run(JSON.stringify(task), id);
+      for (const entry of entries) this.recordReport(id, entry);
+      this.notify();
+      return task;
+    };
+    return entries.length ? this.transaction(write) : write();
+  }
+
+  recordReport(id: string, entry: ReportEntry) {
+    this.db.prepare("INSERT INTO task_reports VALUES (?,?)").run(id, JSON.stringify(entry));
+  }
+  reportEntries(id: string): ReportEntry[] {
+    return this.db.prepare("SELECT data FROM task_reports WHERE task_id=? ORDER BY rowid").all(id)
+      .map(row => JSON.parse(String(row.data)));
   }
 
   event(taskId: string | null, message: string, level: AuditEvent["level"] = "info") {

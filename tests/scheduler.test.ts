@@ -95,6 +95,7 @@ async function launch(s: Setup): Promise<Task> {
 }
 
 async function completeActive(s: Setup, result = 'feito'): Promise<void> {
+  if (s.store.list().some(task => task.status === 'running' && task.mode === 'opencode')) result += '\nAUTOPILOT_DONE';
   s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result, activityKey: 'done-' + Date.now() + '-' + Math.random() });
   await s.scheduler.tick();
 }
@@ -131,7 +132,7 @@ test('execucao unica: ticks concorrentes criam/enviam uma vez e so uma tarefa ro
   assert.equal(s.store.get(second.id).status, 'pending');
   await completeActive(s, 'resultado da primeira');
   assert.equal(s.store.get(first.id).status, 'completed');
-  assert.equal(s.store.get(first.id).result, 'resultado da primeira');
+  assert.equal(s.store.get(first.id).result, 'resultado da primeira\nAUTOPILOT_DONE');
   assert.equal(s.store.get(second.id).status, 'pending', 'a proxima so entra no tick seguinte');
   await launch(s);
   assert.deepEqual(s.adapter.created.map(task => task.id), [first.id, second.id]);

@@ -8,10 +8,22 @@ import { createApp } from "../server/app";
 import { Store } from "../server/store";
 import { Scheduler } from "../server/scheduler";
 import { DemoAdapter, type Adapter, type PermissionReply, type SessionSnapshot } from "../server/adapter";
-import { HttpError } from "../server/errors";
+import { ConfigurationError, HttpError } from "../server/errors";
 import type { OpenCodeOptions, Task, TaskSessionDetail } from "../shared/types";
 
 class FakeAdapter implements Adapter {
+  switchSelection?: Adapter["switchSelection"];
+  async validateSelection(task: Pick<Task, "model" | "agent" | "subagents">) {
+    const options = await this.options();
+    if (task.model && !options.models.some(item => item.id === task.model)) {
+      throw new ConfigurationError(`Modelo não disponível no OpenCode: ${task.model}. Escolha outro modelo na tarefa ou corrija OPENCODE_MODEL.`);
+    }
+    if (task.agent && !options.agents.some(item => item.id === task.agent)) {
+      throw new ConfigurationError(`Agente não disponível no OpenCode: ${task.agent}. Escolha um agente principal válido na tarefa.`);
+    }
+    const unknown = task.subagents?.filter(id => !options.subagents.some(item => item.id === id));
+    if (unknown?.length) throw new ConfigurationError(`Subagente(s) não disponível(is) no OpenCode: ${unknown.join(", ")}. Escolha subagentes válidos na tarefa.`);
+  }
   replies: Array<{ sessionId: string | null; requestID: string; reply: PermissionReply }> = [];
   created: Task[] = [];
   snapshot: SessionSnapshot = {
@@ -25,7 +37,8 @@ class FakeAdapter implements Adapter {
   async inspect(_task: Task) { return this.snapshot; }
   async options(): Promise<OpenCodeOptions> {
     return {
-      models: [{ id: "zcode-proxy/glm-5.4", name: "GLM 5.4", provider: "zcode-proxy" }],
+      models: [{ id: "zcode-proxy/glm-5.4", name: "GLM 5.4", provider: "zcode-proxy" },
+        { id: "zcode-proxy/glm-5.3-flash", name: "GLM 5.3 Flash", provider: "zcode-proxy" }],
       agents: [{ id: "build", name: "Build", description: "Principal" }],
       subagents: [{ id: "explore", name: "Explore", description: "Exploração" }, { id: "general", name: "General" }],
       defaultModel: "zcode-proxy/glm-5.4",
@@ -72,6 +85,84 @@ async function setup(adapter: Adapter, mode: "demo" | "opencode" = "opencode", a
 const input = (root: string) => ({
   title: "Tarefa real", objective: "Executar o objetivo com modelo escolhido.", workspace: root,
 });
+test("API: cria tarefa com verificador e recusa modelo desconhecido", async () => {
+  const s = await setup(new FakeAdapter());
+  try {
+    const verifierModel = "zcode-proxy/glm-5.3-flash";
+    const response = await s.post("/api/tasks", { ...input(s.root), verifierModel });
+    assert.equal(response.status, 201);
+    const task = await response.json() as Task;
+    assert.equal(s.store.get(task.id).verifierModel, verifierModel);
+    assert.equal((await s.post("/api/tasks", { ...input(s.root), verifierModel: "p/desconhecido" })).status, 400);
+    assert.equal(s.store.list().length, 1);
+  } finally { await s.close(); }
+});
+
+test("API: altera selecao de modelos em tarefa pendente e em execucao", async () => {
+  const fake = new FakeAdapter();
+  const s = await setup(fake);
+  try {
+    const model = "zcode-proxy/glm-5.4", flash = "zcode-proxy/glm-5.3-flash";
+    const task = await (await s.post("/api/tasks", { ...input(s.root), model })).json() as Task;
+    const path = `/api/tasks/${task.id}/selection`;
+    const response = await s.post(path, { model: ` ${flash} ` });
+    assert.equal(response.status, 200);
+    assert.equal(s.store.get(task.id).model, flash);
+    assert.ok(s.store.events().some(e => e.taskId === task.id && e.message.includes(`${model} → ${flash}`)));
+    s.store.update(task.id, { status: "running", sessionId: "ses_live", tokens: 321, costUsd: 0.25 });
+    const switches: unknown[] = [];
+    fake.switchSelection = async (old, selection) => {
+      assert.equal(old.model, flash);
+      assert.equal(s.store.get(task.id).model, flash);
+      switches.push(selection);
+    };
+    const changes = { model, subagents: ["general"], subagentModels: [{ agent: "general", model: flash }], verifierModel: flash };
+    const live = await s.post(path, changes);
+    assert.equal(live.status, 200);
+    const updated = s.store.get(task.id);
+    assert.deepEqual(await live.json(), { ok: true, task: updated });
+    assert.deepEqual(updated, { ...updated, ...changes, sessionId: "ses_live", tokens: 321, costUsd: 0.25 });
+    assert.equal((await s.post(path, { maxParallelSubagents: 5 })).status, 200);
+    assert.equal(s.store.get(task.id).maxParallelSubagents, 5);
+    assert.deepEqual(switches, [{ model }]);
+    assert.equal((await s.post(path, { subagents: [] })).status, 400);
+    const report = await (await fetch(`${s.base}/api/tasks/${task.id}/report`)).text();
+    assert.ok(report.includes(`Modelo verificador: ${flash}`) && report.includes(`general: ${flash}`));
+  } finally { await s.close(); }
+});
+
+test("API: valida selecao e rejeita casos invalidos", async () => {
+  const fake = new FakeAdapter();
+  const s = await setup(fake);
+  try {
+    const model = "zcode-proxy/glm-5.4";
+    const task = await (await s.post("/api/tasks", { ...input(s.root), model, agent: "build" })).json() as Task;
+    const original = s.store.get(task.id);
+    const path = `/api/tasks/${task.id}/selection`;
+    for (const body of [{}, { model: "p/x" }, { agent: "x" }, { subagents: ["x"] }, { verifierModel: "p/x" },
+      { subagents: ["general"], subagentModels: [{ agent: "general", model: "p/x" }] }, { maxParallelSubagents: 9 }]) {
+      assert.equal((await s.post(path, body)).status, 400);
+    }
+    assert.deepEqual(s.store.get(task.id), original);
+    assert.equal((await s.post(path, { agent: " " })).status, 200);
+    assert.equal(s.store.get(task.id).agent, undefined);
+    s.store.update(task.id, { status: "running", sessionId: "ses_live" });
+    const before = s.store.get(task.id);
+    for (const body of [{ model: null }, { model: " " }, { agent: null }]) {
+      assert.equal((await s.post(path, body)).status, 400);
+    }
+    fake.switchSelection = async () => { throw new ConfigurationError("Modelo indisponível."); };
+    assert.equal((await s.post(path, { agent: "build" })).status, 400);
+    fake.switchSelection = async () => { throw new Error("indisponível"); };
+    assert.equal((await s.post(path, { agent: "build" })).status, 502);
+    assert.deepEqual(s.store.get(task.id), before);
+    for (const status of ["completed", "cancelled"] as const) {
+      s.store.update(task.id, { status });
+      assert.equal((await s.post(path, { model })).status, 409);
+    }
+  } finally { await s.close(); }
+});
+
 test("POST /api/tasks aceita model/agent e rejeita formato invalido", async () => {
   const fake = new FakeAdapter();
   const s = await setup(fake);
@@ -79,6 +170,7 @@ test("POST /api/tasks aceita model/agent e rejeita formato invalido", async () =
     const response = await s.post("/api/tasks", {
       ...input(s.root), model: "zcode-proxy/glm-5.4", agent: "build",
       subagents: ["explore", "general", "explore"], maxParallelSubagents: 2,
+      subagentModels: [{ agent: "explore", model: "zcode-proxy/glm-5.3-flash" }],
     });
     assert.equal(response.status, 201);
     const task = await response.json() as Task;
@@ -87,6 +179,9 @@ test("POST /api/tasks aceita model/agent e rejeita formato invalido", async () =
     assert.equal(s.store.get(task.id).model, "zcode-proxy/glm-5.4");
     assert.deepEqual(task.subagents, ["explore", "general"], "subagentes deduplicados");
     assert.equal(task.maxParallelSubagents, 2);
+    assert.deepEqual(s.store.get(task.id).subagentModels, [{ agent: "explore", model: "zcode-proxy/glm-5.3-flash" }]);
+    assert.equal((await s.post("/api/tasks", { ...input(s.root), subagents: ["general"], subagentModels: [{ agent: "explore", model: "p/m" }] })).status, 400);
+    assert.equal((await s.post("/api/tasks", { ...input(s.root), subagents: ["general"], subagentModels: [{ agent: "general", model: "invalido" }] })).status, 400);
     assert.equal((await s.post("/api/tasks", { ...input(s.root), model: "sem-provider" })).status, 400);
     assert.equal((await s.post("/api/tasks", { ...input(s.root), agent: "com espaco" })).status, 400);
     assert.equal((await s.post("/api/tasks", { ...input(s.root), subagents: ["com espaco"] })).status, 400);
@@ -244,6 +339,27 @@ test("POST /api/tasks aceita instrucoes via .md sem objetivo e rejeita arquivo i
   } finally { await s.close(); }
 });
 
+test("API aceita markdown grande na tarefa e nas instrucoes adicionais sem truncar", async () => {
+  const fake = new FakeAdapter();
+  const adapter: Adapter = fake;
+  adapter.continue = async () => {};
+  const s = await setup(fake);
+  try {
+    const markdown = "# Instruções longas\n" + "á".repeat(300_000) + "\nFIM";
+    const response = await s.post("/api/tasks", {
+      title: "Arquivo grande", objective: "", workspace: s.root,
+      instructionsMarkdown: markdown, instructionsFileName: "grande.md",
+    });
+    assert.equal(response.status, 201);
+    const task = await response.json() as Task;
+    assert.equal(s.store.get(task.id).instructionsMarkdown, markdown);
+    const additional = "# Mais instruções\n" + "x".repeat(10 * 1024 * 1024) + "\nFIM";
+    const appended = await s.post(`/api/tasks/${task.id}/instructions`, { text: additional, fileName: "mais.md" });
+    assert.equal(appended.status, 201);
+    assert.equal(s.store.get(task.id).instructionsQueue?.[0].text, additional);
+  } finally { await s.close(); }
+});
+
 test("POST /api/tasks aceita exportacao de sessao do OpenCode sem objetivo", async () => {
   const s = await setup(new FakeAdapter());
   try {
@@ -332,7 +448,8 @@ test("GET options/session e POST permission com auditoria sem recursos", async (
   try {
     const options = await (await fetch(`${s.base}/api/opencode/options`)).json() as OpenCodeOptions;
     assert.deepEqual(options, {
-      models: [{ id: "zcode-proxy/glm-5.4", name: "GLM 5.4", provider: "zcode-proxy" }],
+      models: [{ id: "zcode-proxy/glm-5.4", name: "GLM 5.4", provider: "zcode-proxy" },
+        { id: "zcode-proxy/glm-5.3-flash", name: "GLM 5.3 Flash", provider: "zcode-proxy" }],
       agents: [{ id: "build", name: "Build", description: "Principal" }],
       subagents: [{ id: "explore", name: "Explore", description: "Exploração" }, { id: "general", name: "General" }],
       defaultModel: "zcode-proxy/glm-5.4",

@@ -436,6 +436,11 @@ test("supervisionado: API idempotente, múltiplos arquivos, reorder, nova execu�
     assert.equal((await post("/queues", { ...input, requestId: randomUUID(), files: [{ path: "../x.md", content }] })).status, 400);
     assert.equal((await post("/queues", { ...input, requestId: randomUUID(), files: [{ path: "empty.md", content: "" }] })).status, 400);
     assert.equal((await post("/queues", { ...input, requestId: randomUUID(), files: [{ path: "binary.md", content: content + "\0" }] })).status, 400);
+    const large = "# Objetivo grande\n" + "ç".repeat(300_000) + "\nFIM";
+    const largeResponse = await post("/queues", { ...input, requestId: randomUUID(), files: [{ path: "grande.md", content: large }] });
+    assert.equal(largeResponse.status, 201);
+    const largeQueue = await largeResponse.json();
+    assert.equal(scheduler.supervisor.db.objective(largeQueue.objectives[0].id).content, large);
   } finally {
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));

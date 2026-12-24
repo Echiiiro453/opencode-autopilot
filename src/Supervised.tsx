@@ -35,9 +35,9 @@ function Files({ files, onChange, onError, disabled }: { files: MarkdownInput[];
     setLoading(true);
     try {
       const added = await Promise.all([...selected].map(async file => {
-        if (!/\.(md|markdown)$/i.test(file.name) || file.size > 256 * 1024) throw new Error("Use arquivos .md de até 256 KB.");
+        if (!/\.(md|markdown)$/i.test(file.name)) throw new Error("Use arquivos .md ou .markdown.");
         const content = await file.text();
-        if (content.trim().length < 10 || content.length > 100_000) throw new Error(`${file.name}: informe entre 10 e 100.000 caracteres.`);
+        if (content.trim().length < 10) throw new Error(`${file.name}: informe pelo menos 10 caracteres.`);
         return { path: file.webkitRelativePath || file.name, content, watchSource: false };
       }));
       if (files.length + added.length > 50) throw new Error("Adicione até 50 arquivos por envio.");

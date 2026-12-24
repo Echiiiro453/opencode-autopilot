@@ -2,7 +2,7 @@ import { config as loadEnv } from "dotenv";
 import { join } from "node:path";
 import { Store } from "./store";
 import { DemoAdapter, OpenCodeAdapter } from "./adapter";
-import { telegramAlerts } from "./telegram";
+import { telegramAlerts, telegramTaskAlerts, taskStatusObserver, telegramObjectiveProgress, objectivePhaseObserver } from "./telegram";
 import { Scheduler } from "./scheduler";
 import { createApp } from "./app";
 import { acquireInstanceLock } from "./instance-lock";
@@ -18,6 +18,8 @@ const allowAnyWorkspace = ["1", "true"].includes((process.env.AUTOPILOT_ANY_WORK
 const store = new Store(resolveFromProject(process.env.AUTOPILOT_DB || `data/autopilot-${mode}.sqlite`));
 const releaseLock = acquireInstanceLock(store.db);
 const scheduler = new Scheduler(store, mode === "demo" ? new DemoAdapter() : new OpenCodeAdapter(), mode, root, allowAnyWorkspace);
+const taskAlert = mode === "opencode" ? telegramTaskAlerts(process.env.AUTOPILOT_TELEGRAM_TOKEN, process.env.AUTOPILOT_TELEGRAM_CHAT_ID) : undefined;
+const objectiveProgress = mode === "opencode" ? telegramObjectiveProgress(process.env.AUTOPILOT_TELEGRAM_TOKEN, process.env.AUTOPILOT_TELEGRAM_CHAT_ID) : undefined;
 if (mode === "opencode") {
   scheduler.supervisor.notifyObjective = telegramAlerts(process.env.AUTOPILOT_TELEGRAM_TOKEN, process.env.AUTOPILOT_TELEGRAM_CHAT_ID);
 }
@@ -25,6 +27,15 @@ if (mode === "opencode") {
 delete process.env.AUTOPILOT_TELEGRAM_TOKEN;
 delete process.env.AUTOPILOT_TELEGRAM_CHAT_ID;
 const app = createApp(store, scheduler);
+if (taskAlert) {
+  const observe = taskStatusObserver(store.list(), taskAlert);
+  const observeObjectives = objectiveProgress ? objectivePhaseObserver(scheduler.supervisor.db.state().objectives, objectiveProgress) : undefined;
+  const broadcast = store.onChange;
+  store.onChange = () => {
+    broadcast();
+    try { observe(store.list()); observeObjectives?.(scheduler.supervisor.db.state().objectives); } catch { console.warn("Falha ao acompanhar alertas de tarefas."); }
+  };
+}
 const port = parsePort(process.env.PORT);
 export const server = app.listen(port, "127.0.0.1", () => {
   console.log(`Autopilot em http://127.0.0.1:${port} · modo ${mode}`);

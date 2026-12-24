@@ -19,7 +19,7 @@ const files = z.array(z.object({
   path: z.string().max(500).refine(p => {
     try { relativePath(p); return /\.(md|markdown)$/i.test(p); } catch { return false; }
   }, "Informe um caminho relativo .md válido."),
-  content: z.string().max(100_000).refine(s => s.trim().length >= 10 && !s.includes("\0") && !s.includes("\uFFFD"), "Markdown vazio/ilegível."),
+  content: z.string().refine(s => s.trim().length >= 10 && !s.includes("\0") && !s.includes("\uFFFD"), "Markdown vazio/ilegível."),
   watchSource: z.boolean().default(false),
 }).strict()).min(1).max(50);
 const commands = z.array(z.object({

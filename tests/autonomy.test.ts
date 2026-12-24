@@ -14,15 +14,32 @@ function snap(patch: Partial<SessionSnapshot> = {}): SessionSnapshot {
   return { active: true, received: true, tokens: 0, costUsd: 0, activityKey: 'a1', result: '', awaitingInput: false, ...patch };
 }
 class FakeAdapter implements Adapter {
+  async validateSelection() {}
   created: Task[] = [];
+  readOnly = new Set<string>();
+  prompts = new Map<string, string>();
+  snapshots = new Map<string, Partial<SessionSnapshot>>();
+  interrupted: string[] = [];
+  verifierReply?: (task: Task) => Partial<SessionSnapshot>;
+  onPoll?: (task: Task) => Promise<void>;
   continued: Array<{ task: Task; text: string }> = [];
   autoResolved = 0;
   snapshot: SessionSnapshot = snap();
   async health() { return 'fake ok'; }
-  async create(task: Task) { this.created.push({ ...task }); }
+  async create(task: Task, options?: { readOnly: boolean }) {
+    this.created.push({ ...task });
+    if (options?.readOnly) this.readOnly.add(task.sessionId!);
+  }
   async send(_task: Task) {}
-  async interrupt(_task: Task) {}
-  async inspect(_task: Task) { return this.snapshot; }
+  async sendText(task: Task, text: string) {
+    this.prompts.set(task.promptId!, text);
+    if (this.verifierReply) this.snapshots.set(task.sessionId!, this.verifierReply(task));
+  }
+  async interrupt(task: Task) { this.interrupted.push(task.sessionId!); }
+  async inspect(task: Task) {
+    if (this.onPoll) await this.onPoll(task);
+    return { ...this.snapshot, ...this.snapshots.get(task.sessionId!) };
+  }
   async continue(task: Task, text: string) { this.continued.push({ task: { ...task }, text }); }
   async autoResolveInput(_task: Task): Promise<AutoResolveResult> {
     this.autoResolved += 1;
@@ -55,6 +72,34 @@ async function launch(s: Setup): Promise<Task> {
   assert.ok(running, 'esperava tarefa running');
   return running;
 }
+test('seleção sem troca ao vivo preserva sessão e consumo e respeita o ciclo em andamento', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store, { model: 'p/antigo' });
+  const { sessionId } = await launch(s);
+  s.store.update(task.id, { tokens: 123 });
+  const updated = await s.scheduler.updateSelection(task.id, { model: 'p/novo' });
+  assert.equal(updated.model, 'p/novo');
+  assert.equal(updated.sessionId, sessionId);
+  assert.equal(updated.tokens, 123);
+  assert.ok(s.store.events().some(e => e.taskId === task.id && e.message.includes('p/antigo → p/novo')));
+  const cycle = s.scheduler.tick();
+  await assert.rejects(s.scheduler.updateSelection(task.id, { model: 'p/outro' }), { status: 409, message: /executando um ciclo/ });
+  await cycle;
+  assert.equal(s.store.get(task.id).model, 'p/novo');
+});
+
+test('seleção bloqueia o lançamento durante a validação e detecta cancelamento concorrente', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store);
+  s.adapter.validateSelection = async () => {
+    await s.scheduler.tick();
+    assert.equal(s.adapter.created.length, 0);
+    s.store.update(task.id, { status: 'cancelled' });
+  };
+  await assert.rejects(s.scheduler.updateSelection(task.id, { model: 'p/novo' }), { status: 409 });
+  assert.equal(s.store.get(task.id).model, undefined);
+});
+
 test('autonomia total: permissao/formulario resolvidos sem o usuario', async t => {
   const s = await setup(t);
   const task = addTask(s.store);
@@ -520,6 +565,147 @@ test('descoberta de validacao pelo package.json', async t => {
   await writeFile(join(proj, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
   assert.match(discoverValidationCommand(proj), /npm(\.cmd)? test/);
 });
+const approval = JSON.stringify({ approved: true, justification: 'Conferido', gaps: [],
+  references: [{ path: 'resultado-execucao.txt', quote: 'Resultado público' }] });
+const rejection = JSON.stringify({ approved: false, justification: 'Falta cobertura', gaps: ['Teste o caso vazio'] });
+const finished = (activityKey = 'a1') => snap({ active: false, outcome: 'succeeded', activityKey,
+  result: 'Resultado público\nAUTOPILOT_DONE', tokens: 20, costUsd: 0.1 });
+
+async function verifying(t: TestContext, patch: Partial<NewTask> = {}) {
+  const s = await setup(t);
+  const { id } = addTask(s.store, { verifierModel: 'p/revisor', ...patch });
+  const executor = await launch(s);
+  s.adapter.snapshot = finished();
+  s.adapter.verifierReply = () => ({ latestResult: approval, tokens: 7, costUsd: 0.2 });
+  return { ...s, executor, task: () => s.store.get(id) };
+}
+
+test('verificador aprova em sessão limpa somente leitura após validação', async t => {
+  const s = await verifying(t, { agent: 'build', subagents: ['general'], validationCommand: 'node -e "console.log(12345)"' });
+  await s.scheduler.tick();
+  await waitFor('aprovação', () => s.task().status === 'completed');
+  const reviewer = s.adapter.created[1];
+  assert.notEqual(reviewer.sessionId, s.executor.sessionId);
+  assert.equal(reviewer.model, 'p/revisor');
+  assert.equal(reviewer.supervisionRole, 'verifier');
+  assert.equal(reviewer.agent, undefined);
+  assert.deepEqual(reviewer.subagents, []);
+  assert.ok(s.adapter.readOnly.has(reviewer.sessionId!));
+  assert.match(s.adapter.prompts.get(reviewer.promptId!)!, /validacao.txt\n12345/);
+  assert.equal(s.task().verifier?.verdict, 'approved');
+  assert.equal(s.task().tokens, 27);
+  assert.ok(s.store.events().some(e => e.message.includes('Verificador aprovou')));
+});
+
+for (const approve of [true, false]) test(`verificador reprova e ${approve ? 'aprova reparo' : 'pausa ao esgotar ciclos'}`, async t => {
+  const s = await verifying(t, { maxCycles: 1 });
+  s.adapter.verifierReply = task => ({ latestResult: approve && task.verifier?.rounds === 2 ? approval : rejection, tokens: 7 });
+  await s.scheduler.tick();
+  await waitFor('reparo', () => s.adapter.continued.length === 1);
+  const repair = s.adapter.continued[0];
+  assert.equal(repair.task.sessionId, s.executor.sessionId);
+  assert.match(repair.text, /Falta cobertura[\s\S]*Teste o caso vazio/);
+  assert.equal(s.task().cycles, 1);
+  assert.equal(s.task().status, 'running');
+  await s.scheduler.tick();
+  assert.equal(s.adapter.created.length, 2, 'resposta antiga não deve ser verificada novamente');
+  s.adapter.snapshot = finished('a2');
+  await s.scheduler.tick();
+  await waitFor('segunda verificação', () => s.task().status === (approve ? 'completed' : 'paused'));
+  assert.equal(s.task().tokens, 34);
+  assert.equal(s.task().verifier?.verdict, approve ? 'approved' : 'rejected');
+  assert.match(s.task().reason, /Verificador/);
+});
+
+test('verificador ignora resultado cumulativo, tenta três sessões e pausa sem veredito válido', async t => {
+  const s = await verifying(t);
+  s.adapter.verifierReply = task => ({ result: approval, latestResult: task.verifier!.rounds === 1 ? 'inválido' : approval.replace('Resultado público', 'inventado') });
+  await s.scheduler.tick();
+  await waitFor('inválido', () => s.task().status === 'paused');
+  assert.equal(s.adapter.readOnly.size, 3);
+  assert.equal(s.adapter.prompts.size, 3);
+  assert.equal(s.task().verifier?.verdict, 'invalid');
+  assert.equal(s.task().recoverable, false);
+});
+
+for (const failure of ['transporte', 'alteração', 'intervenção']) test(`verificador interrompido por ${failure}`, async t => {
+  const s = await verifying(t);
+  if (failure === 'transporte') s.adapter.create = async (_, options) => { if (options?.readOnly) throw new Error('offline'); };
+  if (failure === 'alteração') s.adapter.onPoll = async task => {
+    if (task.supervisionRole === 'verifier') await writeFile(join(task.workspace, 'mudou.txt'), 'mudança');
+  };
+  if (failure === 'intervenção') s.adapter.verifierReply = () => ({ awaitingInput: true, latestResult: approval });
+  await s.scheduler.tick();
+  await waitFor('erro', () => s.task().status === 'paused');
+  assert.equal(s.task().verifier?.verdict, 'error');
+  assert.deepEqual(s.adapter.interrupted, [s.task().verifier?.sessionId]);
+  assert.equal(s.adapter.autoResolved, 0);
+});
+
+for (const action of ['cancelar', 'desligar', 'prazo']) test(`verificador ativo: ${action}`, async t => {
+  const s = await verifying(t);
+  s.adapter.verifierReply = () => ({ active: true });
+  if (action === 'cancelar') s.adapter.onPoll = async task => {
+    if (task.supervisionRole === 'verifier') await new Promise<void>(() => {});
+  };
+  await s.scheduler.tick();
+  await waitFor('verificando', () => s.task().verifier?.dispatch === 'sent');
+  const id = s.task().id;
+  if (action === 'cancelar') s.scheduler.stopTask(id);
+  if (action === 'desligar') await s.scheduler.shutdown();
+  if (action === 'prazo') {
+    s.store.update(id, { startedAt: Date.now() - 61_000 });
+    s.scheduler.updateLimits(id, { maxRuntimeMinutes: 1 });
+  }
+  await waitFor('parada', () => s.task().status === (action === 'cancelar' ? 'cancelled' : 'paused'));
+  assert.deepEqual(s.adapter.interrupted, [s.task().verifier?.sessionId]);
+  assert.equal(s.task().stopRequested, null);
+});
+
+for (const mode of ['demo', 'opencode'] as const) test(`${mode}: sem verificação aplicável usa apenas o executor`, async t => {
+  const s = await setup(t);
+  const task = addTask(s.store, mode === 'demo' ? { verifierModel: 'p/revisor' } : {});
+  s.store.update(task.id, { mode });
+  s.scheduler = new Scheduler(s.store, s.adapter, mode, s.root);
+  await launch(s);
+  s.adapter.snapshot = finished();
+  await s.scheduler.tick();
+  assert.equal(s.store.get(task.id).status, 'completed');
+  assert.equal(s.adapter.created.length, 1);
+});
+
+test('restart verifying recupera checkpoint sem reutilizar sessão do verificador', async t => {
+  const s = await setup(t);
+  const db = join(s.root, 'data', 'restart.sqlite');
+  const before = new Store(db);
+  const { id } = addTask(before, { verifierModel: 'p/revisor' });
+  before.update(id, { status: 'verifying', attempt: 1, dispatch: 'sent', sessionId: 'ses_x', promptId: 'msg_x', startedAt: Date.now(),
+    verifier: { sessionId: 'ses_antiga', promptId: 'msg_antiga', dispatch: 'sent', startedAt: Date.now(), rounds: 1 } });
+  before.close();
+  const store = new Store(db);
+  const scheduler = new Scheduler(store, s.adapter, 'opencode', s.root);
+  s.adapter.snapshot = finished();
+  s.adapter.verifierReply = () => ({ latestResult: approval });
+  store.paused = true;
+  scheduler.start();
+  try {
+    assert.equal(store.get(id).status, 'paused');
+    assert.equal(store.get(id).recoverable, true);
+    assert.equal(store.get(id).verifier, undefined);
+    await new Promise(resolve => setImmediate(resolve));
+    scheduler.resumeQueue();
+    await scheduler.resumeTask(id);
+    s.adapter.snapshot = finished('nova');
+    await scheduler.tick();
+    await waitFor('nova verificação', () => store.get(id).status === 'completed');
+    assert.notEqual(store.get(id).verifier?.sessionId, 'ses_antiga');
+    assert.equal(store.get(id).verifier?.verdict, 'approved');
+  } finally {
+    await scheduler.shutdown();
+    store.close();
+  }
+});
+
 test('restart validating autonomia total: recuperavel, fila livre', async t => {
   const root = await mkdtemp(join(tmpdir(), 'autopilot-autonomy-restart-'));
   await mkdir(join(root, 'proj'));

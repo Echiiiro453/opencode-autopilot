@@ -84,6 +84,11 @@ export interface Adapter {
    * queued while OpenCode is offline; launch revalidates before creating.
    */
   validateSelection?(task: Pick<Task, "model" | "agent" | "subagents">, workspaceRoot: string): Promise<void>;
+  /**
+   * Applies a new orchestrator model/agent to the live session. Optional so
+   * existing test fakes and the demo adapter keep working without it.
+   */
+  switchSelection?(task: Task, selection: { model?: string; agent?: string }): Promise<void>;
   sessionDetail?(task: Task): Promise<TaskSessionDetail>;
   /** Resolves only a request owned by the task session; returns its action for auditing. */
   replyPermission?(task: Task, requestID: string, reply: PermissionReply): Promise<{ action: string }>;
@@ -147,13 +152,7 @@ export function initialPrompt(task: Task): string {
       "Protocolo de conclusão: só termine quando o objetivo estiver totalmente feito e verificado. Na última linha da resposta final escreva exatamente AUTOPILOT_DONE. Se parar antes de concluir, escreva AUTOPILOT_CONTINUE seguido do que falta — o Autopilot enviará uma continuação automaticamente.",
     );
   }
-  if (task.subagents?.length) {
-    const parallel = Math.min(8, Math.max(1, task.maxParallelSubagents ?? 3));
-    lines.push(
-      `ORQUESTRAÇÃO: você é o orquestrador desta tarefa. Subagentes selecionados pelo usuário: ${task.subagents.join(", ")}. Delegue a eles, pela ferramenta de subagente/tarefa do OpenCode, as partes independentes ou paralelizáveis (exploração do código, fatias de implementação, revisão e testes), usando somente esses subagentes e no máximo ${parallel} simultâneos.`,
-      "Para cada delegação, passe objetivo fechado, arquivos/escopo, restrições e critério de aceite; não delegue tarefa trivial nem duas fatias que editem os mesmos arquivos ao mesmo tempo. Integre os resultados você mesmo, resolva conflitos, confira o trabalho dos subagentes com testes/validação e assuma a responsabilidade final pela entrega — resultado de subagente não é prova de conclusão. As fronteiras desta tarefa (workspace, objetivo, sem push/deploy/publicação/compras) valem também para os subagentes.",
-    );
-  }
+  lines.push(...delegationInstructions(task));
   if (task.retryContext) {
     lines.push(`Contexto da tentativa anterior (não repita o que já falhou sem corrigir a causa):\n${task.retryContext}`);
   }
@@ -163,6 +162,21 @@ export function initialPrompt(task: Task): string {
     "Ao finalizar, descreva alterações, testes executados e pendências. Não declare testes que não executou.",
   );
   return lines.join("\n\n");
+}
+
+function delegationInstructions(task: Task) {
+  const lines: string[] = [];
+  if (task.subagents?.length) {
+    const parallel = Math.min(8, Math.max(1, task.maxParallelSubagents ?? 3));
+    lines.push(
+      `ORQUESTRAÇÃO: você é o orquestrador desta tarefa. Subagentes selecionados pelo usuário: ${task.subagents.join(", ")}. Delegue a eles, pela ferramenta de subagente/tarefa do OpenCode, as partes independentes ou paralelizáveis (exploração do código, fatias de implementação, revisão e testes), usando somente esses subagentes e no máximo ${parallel} simultâneos.`,
+      "Para cada delegação, passe objetivo fechado, arquivos/escopo, restrições e critério de aceite; não delegue tarefa trivial nem duas fatias que editem os mesmos arquivos ao mesmo tempo. Integre os resultados você mesmo, resolva conflitos, confira o trabalho dos subagentes com testes/validação e assuma a responsabilidade final pela entrega — resultado de subagente não é prova de conclusão. As fronteiras desta tarefa (workspace, objetivo, sem push/deploy/publicação/compras) valem também para os subagentes.",
+    );
+    if (task.subagentModels?.length) lines.push(
+      `MODELOS PREFERIDOS PARA DELEGAÇÃO: ${task.subagentModels.map(item => `${item.agent}: ${item.model}`).join("; ")}. Ao chamar a ferramenta de subagente, informe o modelo correspondente no parâmetro model quando disponível. Se a ferramenta ou o agente não aceitar essa escolha, informe a limitação no resultado; não afirme que o modelo foi usado sem confirmação.`
+    );
+  }
+  return lines;
 }
 
 export class OpenCodeAdapter implements Adapter {
@@ -293,6 +307,29 @@ export class OpenCodeAdapter implements Adapter {
     }, request()));
   }
 
+  /**
+   * Applies a new orchestrator model/agent to the existing session, preserving
+   * history and consumption. The SDK cannot unset a session model/agent, so a
+   * cleared selection on a live session is refused upstream (scheduler). Only
+   * keys that really change reach the SDK: the session keeps what it was
+   * created with whenever the new value is equal or absent.
+   */
+  async switchSelection(task: Task, selection: { model?: string; agent?: string }) {
+    if (!selection.model && !selection.agent) return;
+    if (selection.model && !parseModelRef(selection.model)) {
+      throw new ConfigurationError(`Modelo inválido: ${selection.model}. Use o formato provider/model.`);
+    }
+    await this.validateSelection({ model: selection.model, agent: selection.agent }, task.workspace);
+    if (selection.model && selection.model !== task.model) {
+      const model = parseModelRef(selection.model)!;
+      await this.call(client => client.session.switchModel({ sessionID: task.sessionId!, model }, request()));
+    }
+    const agent = selection.agent;
+    if (agent && agent !== task.agent) {
+      await this.call(client => client.session.switchAgent({ sessionID: task.sessionId!, agent }, request()));
+    }
+  }
+
   async send(task: Task) {
     await this.call(client => client.session.prompt({
       sessionID: task.sessionId!,
@@ -316,7 +353,9 @@ export class OpenCodeAdapter implements Adapter {
     await this.call(client => client.session.prompt({
       sessionID: task.sessionId!,
       id,
-      text,
+      text: [text, "Seleção atual de delegação (substitui a anterior):", ...(
+        task.subagents?.length ? delegationInstructions(task) : ["Nenhum subagente selecionado pelo usuário."]
+      )].join("\n\n"),
       metadata: { autopilotTaskId: task.id },
     }, request()));
   }

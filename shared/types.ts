@@ -1,4 +1,26 @@
-export type TaskStatus = "pending" | "running" | "validating" | "completed" | "paused" | "failed" | "cancelled";
+export type TaskStatus = "pending" | "running" | "validating" | "verifying" | "completed" | "paused" | "failed" | "cancelled";
+
+export interface VerifierState {
+  sessionId: string;
+  promptId: string;
+  dispatch: "prepared" | "sending" | "sent" | "done";
+  startedAt: number;
+  rounds: number;
+  verdict?: "approved" | "rejected" | "invalid" | "error";
+  reason?: string;
+  endedAt?: number;
+  tokens?: number | null;
+  costUsd?: number | null;
+}
+
+export function verifierSummary(task: Task, short = false): string {
+  if (!task.verifierModel) return "não configurado";
+  const { verdict, reason } = task.verifier ?? {};
+  const label = verdict === "approved" ? "aprovado" : verdict === "rejected" ? "reprovado"
+    : short || !verdict ? "sem veredito" : verdict === "invalid" ? "inválido" : "erro";
+  const detail = short && reason && reason.length > 160 ? `${reason.slice(0, 160)}…` : reason;
+  return [task.verifierModel, label, detail].filter(Boolean).join(" · ");
+}
 export type Mode = "demo" | "opencode";
 /** full = o Autopilot decide e se recupera sozinho; supervised = espera o usuário. */
 export type Autonomy = "full" | "supervised";
@@ -17,7 +39,7 @@ export interface TaskInstruction {
 
 export interface Task {
   /** Internal transport projection used by the supervised engine, not a classic task setting. */
-  supervisionRole?: "planning" | "secondPlan" | "peer" | "lead" | "blind" | "coverage" | "executing" | "auditing";
+  supervisionRole?: "planning" | "secondPlan" | "peer" | "lead" | "blind" | "coverage" | "executing" | "auditing" | "verifier";
   id: string;
   title: string;
   objective: string;
@@ -66,8 +88,15 @@ export interface Task {
   agent?: string;
   /** Subagent ids the orchestrator may delegate to. Empty = no forced delegation. */
   subagents?: string[];
+  /** Model preferences sent to the orchestrator, not enforced by the backend. */
+  subagentModels?: { agent: string; model: string }[];
   /** Cap on simultaneous subagents the orchestrator should run. */
   maxParallelSubagents?: number;
+  /** Separate AI that will double-check completion before the task ends. */
+  verifierModel?: string;
+  verifier?: VerifierState;
+  /** Total das sessões de verificação desta tentativa, separado do contador do executor. */
+  verifierUsage?: { tokens: number; costUsd: number };
   createdAt: number;
   updatedAt: number;
   startedAt: number | null;
@@ -103,6 +132,9 @@ export interface AuditEvent {
 }
 
 export type TaskLimits = Pick<Task, "maxAttempts" | "maxCycles" | "maxRuntimeMinutes" | "idleTimeoutMinutes" | "maxTokens" | "maxCostUsd">;
+
+/** AI selection of a task: orchestrator model/agent, delegation and the future verifier. */
+export type TaskSelection = Pick<Task, "model" | "agent" | "subagents" | "subagentModels" | "maxParallelSubagents" | "verifierModel">;
 
 export interface Snapshot {
   supervised?: import("./supervised").SupervisedState;

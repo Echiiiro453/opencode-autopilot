@@ -9,9 +9,11 @@ import {
 import type { AgentOption, AuditEvent, DiffView, ModelOption, OpenCodeOptions, PermissionView, SessionMessageView, Snapshot, Task, TaskLimits, TaskSessionDetail, TaskStatus } from "../shared/types";
 import { SESSION_EXPORT_MAX_BYTES, SESSION_EXPORT_SIZE_ERROR, type ParsedSessionExport } from "../shared/session-export";
 import { Supervised } from "./Supervised";
+import { verifierSummary } from "../shared/types";
 
+const isActive = (task: Task) => ["running", "validating", "verifying"].includes(task.status);
 const labels: Record<TaskStatus, string> = {
-  pending: "Na fila", running: "Executando", validating: "Validando",
+  pending: "Na fila", running: "Executando", validating: "Validando", verifying: "Verificando",
   completed: "Concluída", paused: "Pausada", failed: "Falhou", cancelled: "Cancelada",
 };
 const number = (n: number) => new Intl.NumberFormat("pt-BR", { notation: n > 9999 ? "compact" : "standard", maximumFractionDigits: 1 }).format(n);
@@ -108,7 +110,7 @@ function useSession(task: Task, refreshKey: number) {
   const [updatedAt, setUpdatedAt] = useState<number>();
   const [error, setError] = useState("");
   const pending = useRef(false); // autorizações pendentes na última leitura: mantém a atualização mesmo com a tarefa pausada
-  const active = task.status === "running" || task.status === "validating";
+  const active = isActive(task);
   useEffect(() => {
     const lifecycle = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -215,16 +217,16 @@ export function App() {
   }
   const offline = link === "offline";
   const tasks = state?.tasks ?? [];
-  const active = tasks.filter(t => t.status === "running" || t.status === "validating");
+  const active = tasks.filter(isActive);
   const completed = tasks.filter(t => t.status === "completed");
   const pending = tasks.filter(t => t.status === "pending");
   const selectedTask = tasks.find(t => t.id === selected);
   // "Em execução" reúne execução e validação; os demais filtros comparam o status exato.
-  const filtered = tasks.filter(t => (filter === "all" ? true : filter === "running" ? t.status === "running" || t.status === "validating" : t.status === filter)
+  const filtered = tasks.filter(t => (filter === "all" ? true : filter === "running" ? isActive(t) : t.status === filter)
     && `${t.title} ${t.workspace} ${t.objective}`.toLowerCase().includes(search.toLowerCase()));
   // Show the queue in execution order: active first, then pending by
   // priority/age (the scheduler's order), then settled tasks by recency.
-  const rank = (t: Task) => t.status === "running" || t.status === "validating" ? 0
+  const rank = (t: Task) => isActive(t) ? 0
     : t.status === "pending" ? 1 : t.status === "paused" ? 2
     : t.status === "failed" ? 3 : t.status === "completed" ? 4 : 5;
   const ordered = [...filtered].sort((a, b) => rank(a) - rank(b)
@@ -279,7 +281,7 @@ export function App() {
           <div className="content-grid">
             <section className="panel task-panel">
               <div className="section-heading"><div><h2>Fila de execução <span className="count">{tasks.length}</span></h2><p>Do próximo passo ao objetivo concluído.</p></div><ListTodo size={19} className="muted" /></div>
-              <div className="table-toolbar"><div className="filters">{[["all", "Todas"], ["running", "Em execução"], ["pending", "Na fila"], ["paused", "Pausadas"], ["failed", "Falharam"], ["completed", "Concluídas"], ["cancelled", "Canceladas"]].map(([id, label]) => <button key={id} onClick={() => setFilter(id)} aria-pressed={filter === id} className={filter === id ? "selected" : ""}>{label}</button>)}</div><label className="search"><Search size={15} /><input aria-label="Buscar tarefa" placeholder="Buscar tarefa" value={search} onChange={e => setSearch(e.target.value)} /></label></div>
+              <div className="table-toolbar"><div className="filters">{[["all", "Todas"], ["running", "Em execução"], ["verifying", "Verificando"], ["pending", "Na fila"], ["paused", "Pausadas"], ["failed", "Falharam"], ["completed", "Concluídas"], ["cancelled", "Canceladas"]].map(([id, label]) => <button key={id} onClick={() => setFilter(id)} aria-pressed={filter === id} className={filter === id ? "selected" : ""}>{label}</button>)}</div><label className="search"><Search size={15} /><input aria-label="Buscar tarefa" placeholder="Buscar tarefa" value={search} onChange={e => setSearch(e.target.value)} /></label></div>
               {ordered.length ? <div className="task-list">{ordered.map(task => <button className="task-row" key={task.id} onClick={() => setSelected(task.id)}>
                 <span className={`task-icon ${task.status}`}>{task.status === "completed" ? <Check size={19} /> : active.includes(task) ? <LoaderCircle className="spin" size={19} /> : <Terminal size={19} />}</span>
                 <div className="task-info"><strong>{task.title}</strong><span><FolderGit2 size={12} />{folder(task.workspace)}<span className="separator">·</span>Tentativa {task.attempt}/{task.maxAttempts || "∞"}<span className="separator">·</span>{task.autonomy === "supervised" ? "Supervisionada" : "Autonomia total"}{(task.cycles ?? 0) > 0 && <> · {task.cycles} ciclo(s)</>}{task.dependsOnTaskId && <> · Etapa encadeada</>}{task.nextAttemptAt && task.nextAttemptAt > Date.now() && <> · retry {time(task.nextAttemptAt)}</>}</span></div><div className="task-row-end"><Badge status={task.status} /><ArrowUpRight size={16} /></div>
@@ -337,16 +339,105 @@ function Events({ events, compact = false }: { events: AuditEvent[]; compact?: b
   return <div className={`events-list ${compact ? "compact" : ""}`}>{events.map(event => <div className={`event ${event.level}`} key={event.id}><span className="event-dot" /><div><p>{event.message}</p><time>{time(event.at)}</time></div>{!compact && <code>{event.taskId?.slice(0, 8) ?? "sistema"}</code>}</div>)}</div>;
 }
 
+function readSelection(data: FormData) {
+  const subagents = data.getAll("subagents").map(String);
+  const subagentModels = subagents.flatMap(agent => {
+    const model = String(data.get(`subagentModel:${agent}`) || "");
+    return model ? [{ agent, model }] : [];
+  });
+  return { model: String(data.get("model") || ""), agent: String(data.get("agent") || ""),
+    verifierModel: String(data.get("verifierModel") || ""), subagents, subagentModels };
+}
+
+function SelectionFields({ task }: { task?: Task }) {
+  const runtimeHint = useId();
+  const [options, setOptions] = useState<OpenCodeOptions>();
+  const [optionsError, setOptionsError] = useState("");
+  const [optionsAttempt, setOptionsAttempt] = useState(0);
+  const [model, setModel] = useState(task?.model ?? "");
+  const [verifierModel, setVerifierModel] = useState(task?.verifierModel ?? "");
+  const [agent, setAgent] = useState(task?.agent ?? "");
+  const [subagents, setSubagents] = useState<string[]>(task?.subagents ?? []);
+  const [subagentModels, setSubagentModels] = useState<Record<string, string>>(() => Object.fromEntries((task?.subagentModels ?? []).map(item => [item.agent, item.model])));
+  const models = options?.models ?? [];
+  const agents = options?.agents ?? [];
+  const subagentOptions = options?.subagents ?? [];
+  const catalogModels = [...models];
+  const catalogAgents = [...agents];
+  const catalogSubagents = [...subagentOptions];
+  if (task) {
+    for (const id of [task.model, task.verifierModel, ...(task.subagentModels ?? []).map(item => item.model)]) {
+      if (id && !catalogModels.some(item => item.id === id)) catalogModels.push({ id, name: id, provider: "Seleção atual" });
+    }
+    if (task.agent && !catalogAgents.some(item => item.id === task.agent)) catalogAgents.push({ id: task.agent, name: task.agent });
+    for (const id of task.subagents ?? []) {
+      if (!catalogSubagents.some(item => item.id === id)) catalogSubagents.push({ id, name: id });
+    }
+  }
+  const defaultModel = options?.defaultModel && models.some(item => item.id === options.defaultModel) ? options.defaultModel : "";
+  const defaultName = defaultModel ? models.find(item => item.id === defaultModel)?.name ?? defaultModel : "";
+  const providers = catalogModels.reduce<Record<string, ModelOption[]>>((groups, item) => { (groups[item.provider] ??= []).push(item); return groups; }, {});
+  // Lista de modelos/agentes só existe no modo real. Se falhar, o formulário continua utilizável e a tarefa usa o padrão do OpenCode.
+  useEffect(() => {
+    const controller = new AbortController();
+    setOptionsError("");
+    get<OpenCodeOptions>("/api/opencode/options", controller.signal)
+      .then(data => { if (!controller.signal.aborted) setOptions(data); })
+      .catch((e: Error) => { if (!controller.signal.aborted) setOptionsError(e.message); });
+    return () => controller.abort();
+  }, [optionsAttempt]);
+  // A reloaded catalog may no longer offer the previous selection; never
+  // submit a model/agent the select no longer shows.
+  useEffect(() => {
+    if (!options || task) return;
+    if (model && !options.models.some(item => item.id === model)) setModel("");
+    if (agent && !options.agents.some(item => item.id === agent)) setAgent("");
+    setSubagents(current => current.filter(id => options.subagents.some(item => item.id === id)));
+  }, [options, model, agent, task]);
+  return <>
+    <div className="form-divider"><Cpu size={15} /> Orquestração no OpenCode</div>
+    <div className="form-grid execution-grid">
+      <label>Modelo do orquestrador <span className="optional">opcional</span><select name="model" value={model} disabled={!options && !task} onChange={e => setModel(e.target.value)} aria-describedby={runtimeHint}>
+        {options || task ? <option value="" disabled={!!(task?.sessionId && task.model)}>{defaultName ? `Padrão do OpenCode · ${defaultName}` : "Padrão do OpenCode"}</option> : <option value="">{optionsError ? "Padrão do OpenCode" : "Carregando modelos…"}</option>}
+        {Object.entries(providers).map(([provider, items]) => <optgroup key={provider} label={provider}>{items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</optgroup>)}
+      </select></label>
+      <label>Agente orquestrador <span className="optional">opcional</span><select name="agent" value={agent} disabled={!options && !task} onChange={e => setAgent(e.target.value)} aria-describedby={runtimeHint}>
+        {options || task ? <option value="" disabled={!!(task?.sessionId && task.agent)}>Padrão do OpenCode</option> : <option value="">{optionsError ? "Padrão do OpenCode" : "Carregando agentes…"}</option>}
+        {catalogAgents.map(item => <option key={item.id} value={item.id} title={item.description}>{item.name}</option>)}
+      </select>{agent && <small className="agent-description">{catalogAgents.find(item => item.id === agent)?.description}</small>}</label>
+      <label>Modelo verificador (opcional)
+        <select name="verifierModel" value={verifierModel} disabled={!options && !task} onChange={e => setVerifierModel(e.target.value)}>
+          <option value="">— nenhum —</option>
+          {Object.entries(providers).map(([provider, items]) => <optgroup key={provider} label={provider}>{items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</optgroup>)}
+        </select>
+        <small>Uma IA separada revisará a conclusão antes de encerrar a tarefa.</small>
+      </label>
+      <fieldset className="subagents-field">
+        <legend>Subagentes para delegação <span className="optional">opcional</span></legend>
+        {catalogSubagents.length ? <div className="subagents-list">{catalogSubagents.map(item => <label key={item.id} className="subagent-option"><input type="checkbox" checked={subagents.includes(item.id)} onChange={e => setSubagents(current => e.target.checked ? [...current, item.id] : current.filter(id => id !== item.id))} /><span><strong>{item.name}</strong> <code>{item.id}</code>{item.description && <small>{item.description}</small>}</span></label>)}</div>
+          : <p className="subagents-empty">{options ? "O OpenCode não informou subagentes disponíveis." : "Carregando subagentes do OpenCode…"}</p>}
+        {subagents.map(id => <label key={id}>Modelo para {id} <span className="optional">preferência</span>
+          <input type="hidden" name="subagents" value={id} />
+          <select name={`subagentModel:${id}`} value={subagentModels[id] ?? ""} onChange={e => setSubagentModels(current => ({ ...current, [id]: e.target.value }))}>
+            <option value="">Padrão do subagente</option>
+            {Object.entries(providers).map(([provider, items]) => <optgroup key={provider} label={provider}>{items.map(item => <option key={item.id} value={item.id}>{item.name} · {item.id}</option>)}</optgroup>)}
+          </select>
+        </label>)}
+        {!!subagents.length && <small>O modelo é uma instrução ao orquestrador. O uso depende da ferramenta e do subagente aceitarem essa configuração; não é garantido pelo Autopilot.</small>}
+        {!!subagents.length && <label>Subagentes simultâneos (máx.)<select name="maxParallelSubagents" defaultValue={task?.maxParallelSubagents ?? 3}>{(task ? [1, 2, 3, 4, 5, 6, 7, 8] : [1, 2, 3, 4, 6, 8]).map(n => <option key={n} value={n}>{n}</option>)}</select></label>}
+      </fieldset>
+      <p id={runtimeHint} className="form-hint" role="status">{optionsError
+        ? <>Não foi possível carregar modelos e agentes ({optionsError}). {!task && "A tarefa será criada com o padrão do OpenCode."}<button type="button" className="link-button" onClick={() => setOptionsAttempt(attempt => attempt + 1)}><RefreshCw size={12} />Tentar novamente</button></>
+        : options ? <>A sessão é executada de verdade pelo OpenCode e consome créditos do provedor configurado nele. Sem escolha, vale o padrão{defaultName ? ` (${defaultName})` : ""}. Com subagentes marcados, o orquestrador delega as partes independentes e integra o resultado.{!models.length && !agents.length && " O OpenCode não informou modelos ou agentes alternativos."}</>
+        : <>Carregando modelos e agentes do OpenCode… {!task && "Você já pode enviar: sem escolha, vale o padrão."}</>}</p>
+    </div>
+  </>;
+}
+
 function CreateTask({ root, allowAny, mode, onClose, onCreated }: { root: string; allowAny?: boolean; mode: string; onClose: () => void; onCreated: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const real = mode === "opencode";
-  const [options, setOptions] = useState<OpenCodeOptions>();
-  const [optionsError, setOptionsError] = useState("");
-  const [optionsAttempt, setOptionsAttempt] = useState(0);
-  const [model, setModel] = useState("");
-  const [agent, setAgent] = useState("");
-  const [subagents, setSubagents] = useState<string[]>([]);
   const [instructions, setInstructions] = useState<{ name: string; text: string }>({ name: "", text: "" });
   const [instructionsError, setInstructionsError] = useState("");
   const [sessionExport, setSessionExport] = useState<{ name: string; json: string; parsed: ParsedSessionExport } | null>(null);
@@ -362,39 +453,13 @@ function CreateTask({ root, allowAny, mode, onClose, onCreated }: { root: string
   const sessionExportWorker = useRef<Worker | null>(null);
   useEffect(() => () => { sessionExportWorker.current?.terminate(); }, []);
   const hasAttachment = Boolean(instructions.text.trim() || sessionExport);
-  const label = useId(), description = useId(), workspaceHint = useId(), validationHint = useId(), runtimeHint = useId();
-  const models = options?.models ?? [];
-  const agents = options?.agents ?? [];
-  const subagentOptions = options?.subagents ?? [];
-  const defaultModel = options?.defaultModel && models.some(item => item.id === options.defaultModel) ? options.defaultModel : "";
-  const defaultName = defaultModel ? models.find(item => item.id === defaultModel)?.name ?? defaultModel : "";
-  const providers = models.reduce<Record<string, ModelOption[]>>((groups, item) => { (groups[item.provider] ??= []).push(item); return groups; }, {});
-  // Lista de modelos/agentes só existe no modo real. Se falhar, o formulário continua utilizável e a tarefa usa o padrão do OpenCode.
-  useEffect(() => {
-    if (!real) return;
-    const controller = new AbortController();
-    setOptionsError("");
-    get<OpenCodeOptions>("/api/opencode/options", controller.signal)
-      .then(data => { if (!controller.signal.aborted) setOptions(data); })
-      .catch((e: Error) => { if (!controller.signal.aborted) setOptionsError(e.message); });
-    return () => controller.abort();
-  }, [real, optionsAttempt]);
-  // A reloaded catalog may no longer offer the previous selection; never
-  // submit a model/agent the select no longer shows.
-  useEffect(() => {
-    if (!options) return;
-    if (model && !options.models.some(item => item.id === model)) setModel("");
-    if (agent && !options.agents.some(item => item.id === agent)) setAgent("");
-    setSubagents(current => current.filter(id => options.subagents.some(item => item.id === id)));
-  }, [options, model, agent]);
+  const label = useId(), description = useId(), workspaceHint = useId(), validationHint = useId();
   async function loadInstructions(file: File | undefined) {
     setInstructionsError("");
     if (!file) return;
     if (!/\.(md|markdown)$/i.test(file.name)) { setInstructionsError("Use um arquivo .md ou .markdown."); return; }
-    if (file.size > 256 * 1024) { setInstructionsError("Arquivo muito grande: o limite é 256 KB."); return; }
     const text = await file.text();
     if (text.trim().length < 10) { setInstructionsError("O arquivo .md está vazio ou curto demais."); return; }
-    if (text.length > 100_000) { setInstructionsError("Instruções muito longas: o limite é 100.000 caracteres."); return; }
     setInstructions({ name: file.name, text });
   }
   function loadSessionExport(file: File | undefined) {
@@ -437,6 +502,7 @@ function CreateTask({ root, allowAny, mode, onClose, onCreated }: { root: string
     event.preventDefault();
     if (busy || sessionExportLoading || sessionExportError) return;
     const data = new FormData(event.currentTarget);
+    const { model, agent, verifierModel, subagents, subagentModels } = readSelection(data);
     setBusy(true); setError("");
     try {
       await post("/api/tasks", {
@@ -450,7 +516,9 @@ function CreateTask({ root, allowAny, mode, onClose, onCreated }: { root: string
         autonomy: data.get("autonomy") || "full",
         // Vazio (ou ausente) = padrão do OpenCode.
         ...(real && model ? { model } : {}), ...(real && agent ? { agent } : {}),
-        ...(real && subagents.length ? { subagents, maxParallelSubagents: Number(data.get("maxParallelSubagents") || 3) } : {}),
+        ...(real && verifierModel ? { verifierModel } : {}),
+        ...(real && subagents.length ? { subagents, maxParallelSubagents: Number(data.get("maxParallelSubagents") || 3),
+          subagentModels } : {}),
       });
       onCreated();
     } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
@@ -464,7 +532,7 @@ function CreateTask({ root, allowAny, mode, onClose, onCreated }: { root: string
         {instructionsError && <p className="form-hint" role="alert">{instructionsError}</p>}
         {instructions.text.trim() ? <>
           <p className="form-hint" role="status">Carregado: <code>{instructions.name}</code> · {instructions.text.length.toLocaleString("pt-BR")} caracteres. O conteúdo vai junto no prompt do agente. <button type="button" className="link-button" onClick={() => setInstructions({ name: "", text: "" })}>Remover</button></p>
-          <label>Conteúdo do .md (editável)<textarea value={instructions.text} maxLength={100000} rows={8} onChange={e => setInstructions(current => ({ ...current, text: e.target.value }))} /></label>
+          <label>Conteúdo do .md (editável)<textarea value={instructions.text} rows={8} onChange={e => setInstructions(current => ({ ...current, text: e.target.value }))} /></label>
         </> : <p className="form-hint">Anexe um .md com as instruções detalhadas; com ele, o objetivo acima vira opcional.</p>}
       </div>
       <div className="instructions-md">
@@ -493,29 +561,7 @@ function CreateTask({ root, allowAny, mode, onClose, onCreated }: { root: string
         <label>Ciclos de continuação/reparo (0 = ilimitado)<input name="maxCycles" type="number" min={0} max={1000} value={cycleLimit} onChange={e => setCycleLimit(Number(e.target.value))} required /></label>
         <label>Prioridade<select name="priority" defaultValue="0"><option value="0">Normal</option><option value="5">Alta</option><option value="10">Urgente</option></select></label>
       </div>
-      {real && <>
-        <div className="form-divider"><Cpu size={15} /> Orquestração no OpenCode</div>
-        <div className="form-grid execution-grid">
-          <label>Modelo do orquestrador <span className="optional">opcional</span><select name="model" value={model} disabled={!options} onChange={e => setModel(e.target.value)} aria-describedby={runtimeHint}>
-            {options ? <option value="">{defaultName ? `Padrão do OpenCode · ${defaultName}` : "Padrão do OpenCode"}</option> : <option value="">{optionsError ? "Padrão do OpenCode" : "Carregando modelos…"}</option>}
-            {Object.entries(providers).map(([provider, items]) => <optgroup key={provider} label={provider}>{items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</optgroup>)}
-          </select></label>
-          <label>Agente orquestrador <span className="optional">opcional</span><select name="agent" value={agent} disabled={!options} onChange={e => setAgent(e.target.value)} aria-describedby={runtimeHint}>
-            {options ? <option value="">Padrão do OpenCode</option> : <option value="">{optionsError ? "Padrão do OpenCode" : "Carregando agentes…"}</option>}
-            {agents.map(item => <option key={item.id} value={item.id} title={item.description}>{item.name}</option>)}
-          </select>{agent && <small className="agent-description">{agents.find(item => item.id === agent)?.description}</small>}</label>
-          <fieldset className="subagents-field">
-            <legend>Subagentes para delegação <span className="optional">opcional</span></legend>
-            {subagentOptions.length ? <div className="subagents-list">{subagentOptions.map(item => <label key={item.id} className="subagent-option"><input type="checkbox" checked={subagents.includes(item.id)} onChange={e => setSubagents(current => e.target.checked ? [...current, item.id] : current.filter(id => id !== item.id))} /><span><strong>{item.name}</strong> <code>{item.id}</code>{item.description && <small>{item.description}</small>}</span></label>)}</div>
-              : <p className="subagents-empty">{options ? "O OpenCode não informou subagentes disponíveis." : "Carregando subagentes do OpenCode…"}</p>}
-            {!!subagents.length && <label>Subagentes simultâneos (máx.)<select name="maxParallelSubagents" defaultValue="3">{[1, 2, 3, 4, 6, 8].map(n => <option key={n} value={n}>{n}</option>)}</select></label>}
-          </fieldset>
-          <p id={runtimeHint} className="form-hint" role="status">{optionsError
-            ? <>Não foi possível carregar modelos e agentes ({optionsError}). A tarefa será criada com o padrão do OpenCode.<button type="button" className="link-button" onClick={() => setOptionsAttempt(attempt => attempt + 1)}><RefreshCw size={12} />Tentar novamente</button></>
-            : options ? <>A sessão é executada de verdade pelo OpenCode e consome créditos do provedor configurado nele. Sem escolha, vale o padrão{defaultName ? ` (${defaultName})` : ""}. Com subagentes marcados, o orquestrador delega as partes independentes e integra o resultado.{!models.length && !agents.length && " O OpenCode não informou modelos ou agentes alternativos."}</>
-            : <>Carregando modelos e agentes do OpenCode… Você já pode enviar: sem escolha, vale o padrão.</>}</p>
-        </div>
-      </>}
+      {real && <SelectionFields />}
       {error && <div className="notice error" role="alert">{error}</div>}
       <div className="modal-footer"><button type="button" className="button secondary" disabled={busy} onClick={onClose}>Voltar</button><button className="button primary" disabled={busy || sessionExportLoading || Boolean(sessionExportError)}>{busy || sessionExportLoading ? <LoaderCircle size={16} className="spin" /> : <Plus size={16} />}Adicionar à fila</button></div>
     </form>
@@ -561,6 +607,8 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
   const [tab, setTab] = useState<TabId>("result");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [editingSelection, setEditingSelection] = useState(false);
+  const [savingSelection, setSavingSelection] = useState(false);
   const [editingLimits, setEditingLimits] = useState(false);
   const [savingLimits, setSavingLimits] = useState(false);
   const [addingInstructions, setAddingInstructions] = useState(false);
@@ -579,11 +627,28 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
   const refresh = () => setRefreshKey(key => key + 1);
   const pending = (session?.permissions ?? []).filter(request => !handled[request.id]);
   const counts: Record<TabId, number> = { result: 0, chat: session?.messages.length ?? 0, changes: session?.diffs.length ?? 0, permissions: pending.length };
-  const automatic = task.status === "running" || task.status === "validating" || pending.length > 0;
+  const automatic = isActive(task) || pending.length > 0;
   const messages = session ? [...session.messages].sort((a, b) => a.createdAt - b.createdAt) : [];
   async function run(path: string) {
     setError("");
     setError(await onAction(path));
+  }
+  async function saveSelection(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || savingSelection) return;
+    const data = new FormData(event.currentTarget);
+    const { model, agent, verifierModel, subagents, subagentModels } = readSelection(data);
+    setSavingSelection(true); setError(""); setNotice("");
+    try {
+      await post(`/api/tasks/${task.id}/selection`, {
+        ...(model || task.model ? { model: model || null } : {}),
+        ...(agent || task.agent ? { agent: agent || null } : {}),
+        verifierModel: verifierModel || null, subagents, subagentModels,
+        ...(data.has("maxParallelSubagents") ? { maxParallelSubagents: Number(data.get("maxParallelSubagents")) } : {}),
+      });
+      setEditingSelection(false);
+      setNotice("Seleção salva. Modelo/agente aplicados à sessão atual quando possível; subagentes e verificador valem a partir do próximo ciclo/etapa. Sessão e consumo preservados.");
+    } catch (e) { setError((e as Error).message); } finally { setSavingSelection(false); }
   }
   async function saveLimits(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -600,13 +665,13 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
   async function loadInstructionFile(file?: File) {
     if (!file) return;
     setInstructionError("");
-    if (!/\.(md|markdown)$/i.test(file.name) || file.size > 256 * 1024) {
-      setInstructionError("Selecione um .md ou .markdown de até 256 KB."); return;
+    if (!/\.(md|markdown)$/i.test(file.name)) {
+      setInstructionError("Selecione um arquivo .md ou .markdown."); return;
     }
     setInstructionBusy(true);
     try {
       const text = await file.text();
-      if (text.trim().length < 10 || text.length > 100_000) throw new Error("As instruções precisam ter entre 10 e 100.000 caracteres.");
+      if (text.trim().length < 10) throw new Error("As instruções precisam ter pelo menos 10 caracteres.");
       setInstructionText(text); setInstructionFile(file.name);
     } catch (e) { setInstructionError((e as Error).message); } finally { setInstructionBusy(false); }
   }
@@ -641,7 +706,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
   const empty = task.mode === "demo"
     ? { chat: "No modo demo não há conversa: a tarefa é simulada e nenhuma IA é chamada.", changes: "No modo demo nenhum arquivo é alterado." }
     : { chat: task.status === "pending" ? "A conversa aparece quando a sessão começar." : "O OpenCode ainda não registrou mensagens nesta sessão.", changes: task.status === "pending" ? "As alterações aparecem quando o agente editar arquivos." : "O OpenCode ainda não registrou alterações de arquivos nesta sessão." };
-  return <Dialog onClose={onClose} busy={busy || savingLimits || instructionBusy || !!replying} label={label} className="detail-modal"><div className="modal-heading"><div><div className="heading-meta"><Badge status={task.status} /><span className={`session-tag ${task.mode}`}>{task.mode === "demo" ? "Simulação" : "Sessão real"}</span></div><h2 id={label}>{task.title}</h2><p className="break">{task.workspace}</p></div><button className="icon-button" aria-label="Fechar" disabled={busy || savingLimits || instructionBusy || !!replying} onClick={onClose}><X size={20} /></button></div>
+  return <Dialog onClose={onClose} busy={busy || savingLimits || savingSelection || instructionBusy || !!replying} label={label} className="detail-modal"><div className="modal-heading"><div><div className="heading-meta"><Badge status={task.status} /><span className={`session-tag ${task.mode}`}>{task.mode === "demo" ? "Simulação" : "Sessão real"}</span></div><h2 id={label}>{task.title}</h2><p className="break">{task.workspace}</p></div><button className="icon-button" aria-label="Fechar" disabled={busy || savingLimits || savingSelection || instructionBusy || !!replying} onClick={onClose}><X size={20} /></button></div>
     {pending.length > 0 && tab !== "permissions" && <div className="detail-alert" role="alert"><ShieldAlert size={18} /><div><strong>A sessão aguarda {pending.length === 1 ? "uma autorização" : `${pending.length} autorizações`}.</strong><span>{task.autonomy === "supervised" ? "Decida cada pedido para o agente continuar." : "Autonomia total: será aprovado automaticamente no próximo ciclo."}</span></div><button className="button secondary" onClick={() => setTab("permissions")}>Revisar</button></div>}
     <div className="tabs" role="tablist" aria-label="Detalhes da tarefa">{tabs.map((item, index) => <button key={item.id} ref={element => { tabButtons.current[item.id] = element; }} role="tab" type="button" id={`${ids}-tab-${item.id}`} className="tab" aria-selected={tab === item.id} aria-controls={`${ids}-panel-${item.id}`} tabIndex={tab === item.id ? 0 : -1} onClick={() => setTab(item.id)} onKeyDown={event => tabKeys(event, index)}>
       <item.icon size={14} />{item.label}{counts[item.id] > 0 && <b className={`tab-count ${item.id === "permissions" ? "alert" : ""}`}>{counts[item.id]}</b>}</button>)}
@@ -654,6 +719,11 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
       <div className="detail-stats"><span><Clock3 size={16} />{task.maxRuntimeMinutes === 0 ? "Tempo ilimitado" : `${task.maxRuntimeMinutes} min máx.`}</span><span><Gauge size={16} />{number((task.spentTokens ?? 0) + task.tokens)} / {task.maxTokens === 0 ? "sem teto de tokens" : number(task.maxTokens)}</span><span><Wallet size={16} />{money((task.spentCostUsd ?? 0) + task.costUsd)} / {task.maxCostUsd === 0 ? "custo ilimitado" : money(task.maxCostUsd)}</span></div>
       {task.reason && <div className="notice">{task.reason}</div>}
       {canEditLimits && <button className="button secondary" disabled={busy || savingLimits} onClick={() => setEditingLimits(value => !value)}><Settings2 size={15} />Editar limites</button>}
+      {canEditLimits && task.mode === "opencode" && <button className="button secondary" disabled={busy || savingSelection} onClick={() => setEditingSelection(value => !value)}><Cpu size={15} />Modelos e agentes</button>}
+      {editingSelection && canEditLimits && task.mode === "opencode" && <form onSubmit={saveSelection} aria-label="Editar modelos e agentes">
+        <SelectionFields task={task} />
+        <button type="submit" className="button primary" disabled={busy || savingSelection}>{savingSelection ? "Salvando…" : "Salvar seleção"}</button>
+      </form>}
       {editingLimits && canEditLimits && <form onSubmit={saveLimits} aria-label="Editar limites da tarefa">
         <p className="form-hint">0 = ilimitado. Alterações valem na execução atual; o consumo registrado não é zerado. Tempo é contado desde o início desta janela.</p>
         <div className="form-grid">{limitInputs.map(({ key, label: fieldLabel, max, step }) => <label key={key}>{fieldLabel} (0 = ilimitado)<input name={key} type="number" min={0} max={max} step={step ?? 1} required defaultValue={task[key] ?? task.maxAttempts} disabled={savingLimits} /></label>)}</div>
@@ -667,7 +737,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
         <p className="form-hint">Entram na fila desta tarefa e usam a mesma sessão. Começam após a etapa atual concluir com sucesso. Limites e consumo continuam compartilhados.</p>
         <label>Arquivo de instruções (.md)<input type="file" accept=".md,.markdown,text/markdown" disabled={instructionBusy} onChange={e => { void loadInstructionFile(e.target.files?.[0]); e.target.value = ""; }} /></label>
         {instructionFile && <p className="form-hint">Arquivo: {instructionFile}</p>}
-        <label>Próximas instruções<textarea value={instructionText} onChange={e => { setInstructionText(e.target.value); setInstructionError(""); }} required minLength={10} maxLength={100000} rows={8} disabled={instructionBusy} placeholder="Escreva as próximas instruções ou carregue um .md…" /></label>
+        <label>Próximas instruções<textarea value={instructionText} onChange={e => { setInstructionText(e.target.value); setInstructionError(""); }} required minLength={10} rows={8} disabled={instructionBusy} placeholder="Escreva as próximas instruções ou carregue um .md…" /></label>
         {instructionError && <p role="alert">{instructionError}</p>}
         <button type="submit" className="button primary" disabled={busy || instructionBusy || instructionText.trim().length < 10}>{instructionBusy ? "Salvando…" : "Adicionar à tarefa atual"}</button>
         <button type="button" className="button secondary" disabled={instructionBusy} onClick={() => setAddingInstructions(false)}>Fechar instruções</button>
@@ -681,7 +751,10 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
       <h3>Objetivo autorizado</h3><p className="pre-wrap">{task.objective}</p>
       {!!task.instructionsMarkdown?.trim() && <><h3>Instruções (.md{task.instructionsFileName ? `: ${task.instructionsFileName}` : ""})</h3><pre>{task.instructionsMarkdown}</pre></>}
       {!!task.sessionContext?.trim() && <><h3>Sessão anterior exportada{task.sessionExportTitle ? `: ${task.sessionExportTitle}` : ""}{task.sessionExportFileName ? ` (${task.sessionExportFileName})` : ""}</h3><pre>{task.sessionContext}</pre></>}
-      <h3>Checkpoint</h3><div className="checkpoint"><code>{task.sessionId ?? "Aguardando início"}</code><span>Tentativa {task.attempt}/{task.maxAttempts || "∞"} · {task.mode === "demo" ? "Simulação" : "OpenCode"} · {task.autonomy === "supervised" ? "Supervisionada" : "Autonomia total"} · Ciclos {task.cycles ?? 0}/{(task.maxCycles ?? task.maxAttempts) || "∞"}{task.nextAttemptAt && task.nextAttemptAt > Date.now() ? ` · retry automático às ${time(task.nextAttemptAt)}` : ""}</span>{!!(task.model || task.agent) && <span>Orquestrador: {task.model && <>modelo <code>{task.model}</code></>}{task.model && task.agent && " · "}{task.agent && <>agente <code>{task.agent}</code></>}</span>}{!!task.subagents?.length && <span>Subagentes: {task.subagents.map(id => <code key={id}>{id}</code>).reduce<ReactNode[]>((acc, item, index) => index ? [...acc, " · ", item] : [item], [])} · até {task.maxParallelSubagents ?? 3} simultâneos</span>}</div>
+      <h3>Checkpoint</h3><div className="checkpoint"><code>{task.sessionId ?? "Aguardando início"}</code><span>Tentativa {task.attempt}/{task.maxAttempts || "∞"} · {task.mode === "demo" ? "Simulação" : "OpenCode"} · {task.autonomy === "supervised" ? "Supervisionada" : "Autonomia total"} · Ciclos {task.cycles ?? 0}/{(task.maxCycles ?? task.maxAttempts) || "∞"}{task.nextAttemptAt && task.nextAttemptAt > Date.now() ? ` · retry automático às ${time(task.nextAttemptAt)}` : ""}</span>{!!(task.model || task.agent) && <span>Orquestrador: {task.model && <>modelo <code>{task.model}</code></>}{task.model && task.agent && " · "}{task.agent && <>agente <code>{task.agent}</code></>}</span>}{!!task.subagents?.length && <span>Subagentes: {task.subagents.map(id => <code key={id}>{id}</code>).reduce<ReactNode[]>((acc, item, index) => index ? [...acc, " · ", item] : [item], [])} · até {task.maxParallelSubagents ?? 3} simultâneos</span>}
+        {!!task.subagentModels?.length && <span>Modelos dos subagentes: {task.subagentModels.map(item => `${item.agent}: ${item.model}`).join(" · ")}</span>}
+        <span>Verificador: {verifierSummary(task, true)}</span>
+      </div>
       <h3>Resultado</h3><pre>{task.result || "O resultado será salvo quando a sessão terminar."}</pre>
       {task.initialResult && <details><summary>Resultado da etapa inicial</summary><pre>{task.initialResult}</pre></details>}
       <h3>Validação</h3><pre>{task.validationCommand ? `$ ${task.validationCommand}\n\n${task.validationOutput || "Ainda não executada."}` : task.autonomy === "supervised" ? "Nenhum comando determinístico configurado." : "Nenhum comando configurado: na autonomia total o teste do projeto é descoberto ao concluir."}</pre>
@@ -709,6 +782,6 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
         : <PanelState icon={<ShieldCheck size={26} />} title="Nenhuma autorização pendente." text={task.mode === "demo" ? "No modo demo nenhuma permissão é solicitada: a tarefa é simulada." : "Quando o agente pedir permissão para executar uma ação, o pedido aparece aqui e no próprio OpenCode."} />}
     </> : <SessionState error={sessionError} retry={refresh} />)}</div>
     {error && <div className="notice error" role="alert">{error}<button aria-label="Fechar aviso" onClick={() => setError("")}><X size={16} /></button></div>}
-    <div className="modal-footer detail-actions"><a className="button secondary" href={`/api/tasks/${task.id}/report`} download><ArrowDownToLine size={15} />Relatório</a><div>{["paused", "failed"].includes(task.status) && <button className="button primary" disabled={busy || savingLimits || !!task.stopRequested || (task.maxAttempts > 0 && task.attempt >= task.maxAttempts)} onClick={() => void run(`/api/tasks/${task.id}/retry`)}><Play size={14} />Nova tentativa</button>}{["pending", "running", "validating", "paused"].includes(task.status) && <button className="button danger" disabled={busy || savingLimits || !!task.stopRequested} onClick={() => void run(`/api/tasks/${task.id}/cancel`)}><Square size={13} />{task.stopRequested ? "Interrompendo…" : "Cancelar"}</button>}</div></div>
+    <div className="modal-footer detail-actions"><a className="button secondary" href={`/api/tasks/${task.id}/report`} download><ArrowDownToLine size={15} />Relatório</a><div>{["paused", "failed"].includes(task.status) && <button className="button primary" disabled={busy || savingLimits || !!task.stopRequested || (task.maxAttempts > 0 && task.attempt >= task.maxAttempts)} onClick={() => void run(`/api/tasks/${task.id}/retry`)}><Play size={14} />Nova tentativa</button>}{(isActive(task) || ["pending", "paused"].includes(task.status)) && <button className="button danger" disabled={busy || savingLimits || !!task.stopRequested} onClick={() => void run(`/api/tasks/${task.id}/cancel`)}><Square size={13} />{task.stopRequested ? "Interrompendo…" : "Cancelar"}</button>}</div></div>
   </Dialog>;
 }

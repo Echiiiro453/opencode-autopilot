@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { AuditEvent, Mode, Task } from "../shared/types";
 import { HttpError } from "./errors";
 
-export type NewTask = Pick<Task, "title" | "objective" | "instructionsMarkdown" | "instructionsFileName" | "sessionContext" | "sessionExportFileName" | "sessionExportTitle" | "dependsOnTaskId" | "workspace" | "priority" | "maxAttempts" | "maxCycles" | "maxRuntimeMinutes" | "idleTimeoutMinutes" | "maxTokens" | "maxCostUsd" | "validationCommand" | "model" | "agent" | "subagents" | "maxParallelSubagents" | "autonomy">;
+export type NewTask = Pick<Task, "title" | "objective" | "instructionsMarkdown" | "instructionsFileName" | "sessionContext" | "sessionExportFileName" | "sessionExportTitle" | "dependsOnTaskId" | "workspace" | "priority" | "maxAttempts" | "maxCycles" | "maxRuntimeMinutes" | "idleTimeoutMinutes" | "maxTokens" | "maxCostUsd" | "validationCommand" | "model" | "agent" | "subagents" | "subagentModels" | "maxParallelSubagents" | "verifierModel" | "autonomy">;
 
 const finite = z.number().refine(Number.isFinite, "número inválido");
 const nullableFinite = finite.nullable().default(null);
@@ -41,7 +41,7 @@ const taskRecordSchema = z.object({
   workspace: z.string(),
   mode: z.enum(["demo", "opencode"]),
   priority: finite,
-  status: z.enum(["pending", "running", "validating", "completed", "paused", "failed", "cancelled"]),
+  status: z.enum(["pending", "running", "validating", "verifying", "completed", "paused", "failed", "cancelled"]),
   sessionId: z.string().nullable().default(null),
   promptId: z.string().nullable().default(null),
   dispatch: z.enum(["prepared", "sending", "sent"]).default("prepared"),
@@ -56,7 +56,17 @@ const taskRecordSchema = z.object({
   model: z.string().optional(),
   agent: z.string().optional(),
   subagents: z.array(z.string()).default([]),
+  subagentModels: z.array(z.object({ agent: z.string(), model: z.string() })).default([]),
   maxParallelSubagents: finite.default(3),
+  verifierModel: z.string().optional(),
+  verifier: z.object({
+    sessionId: z.string(), promptId: z.string(), dispatch: z.enum(["prepared", "sending", "sent", "done"]),
+    startedAt: z.number(), rounds: z.number(),
+    verdict: z.enum(["approved", "rejected", "invalid", "error"]).optional(),
+    reason: z.string().optional(), endedAt: z.number().optional(),
+    tokens: z.number().nullable().optional(), costUsd: z.number().nullable().optional(),
+  }).optional(),
+  verifierUsage: z.object({ tokens: z.number(), costUsd: z.number() }).optional(),
   createdAt: finite,
   updatedAt: finite,
   startedAt: nullableFinite,
@@ -183,6 +193,7 @@ export class Store {
       sessionExportFileName: input.sessionExportFileName ?? "",
       sessionExportTitle: input.sessionExportTitle ?? "",
       maxParallelSubagents: input.maxParallelSubagents ?? 3,
+      verifierModel: input.verifierModel,
       retryContext: "", recoverable: false, spentTokens: 0, spentCostUsd: 0,
     };
     return this.transaction(() => {

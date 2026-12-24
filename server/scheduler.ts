@@ -1,13 +1,24 @@
 import { randomUUID } from "node:crypto";
-import type { Adapter } from "./adapter";
+import { setTimeout as delay } from "node:timers/promises";
+import { redact, revision } from "./supervised-files";
+import { buildVerifierPrompt, parseVerifierReply, validateReferences, type VerifierBundle } from "./verifier";
+import type { Adapter, SessionSnapshot } from "./adapter";
 import { Store } from "./store";
 import { validate } from "./validator";
 import { resolveWorkspace } from "./workspace";
-import type { Mode, Task, TaskLimits } from "../shared/types";
+import type { Mode, Task, TaskLimits, TaskSelection } from "../shared/types";
+import { selectionEditSchema, type SelectionEdit } from "./selection";
 import { ConfigurationError, HttpError } from "./errors";
 import { completionSignal } from "./opencode-public";
 import { discoverValidationCommand } from "./validation-discovery";
 import { Supervisor } from "./supervisor";
+
+const activeTask = (task: Task) => ["running", "validating", "verifying"].includes(task.status);
+const objective = (task: Task) => task.instructionsQueue?.find(item => item.status === "running")?.text ?? task.objective;
+const consumption = (task: Task, snapshot: Pick<Task, "tokens" | "costUsd">) => ({
+  tokens: Math.max(task.tokens, snapshot.tokens + (task.verifierUsage?.tokens ?? 0)),
+  costUsd: Math.max(task.costUsd, snapshot.costUsd + (task.verifierUsage?.costUsd ?? 0)),
+});
 
 export class Scheduler {
   readonly supervisor: Supervisor;
@@ -38,7 +49,16 @@ export class Scheduler {
   start() {
     this.stopping = false;
     for (const task of this.store.list()) {
-      if (task.status === "validating") {
+      if (task.status === "verifying") {
+        const recoverable = this.full(task) && !task.stopRequested;
+        const reason = "Verificação interrompida por reinicialização. A retomada exigirá nova verificação.";
+        this.store.transaction(() => {
+          if (!recoverable) this.store.paused = true;
+          this.store.update(task.id, { status: task.stopRequested ?? "paused", stopRequested: null, recoverable, reason, verifier: undefined });
+          this.store.event(task.id, reason, "warning");
+        });
+        if (task.verifier && task.mode === this.mode) void this.adapter.interrupt(this.verifierSession(task)).catch(() => {});
+      } else if (task.status === "validating") {
         const full = task.autonomy !== "supervised" && !task.stopRequested;
         this.store.transaction(() => {
           if (!full) this.store.paused = true;
@@ -65,7 +85,7 @@ export class Scheduler {
     // Pause only the active task. A normal shutdown must not persist a
     // global queue pause that silently blocks pending work after restart.
     for (const task of this.store.list()) {
-      if (task.status === "running" || task.status === "validating") {
+      if (activeTask(task)) {
         try {
           this.stopTask(task.id, "paused");
           // Shutdown não é decisão do usuário: no restart a autonomia retoma.
@@ -103,7 +123,7 @@ export class Scheduler {
     this.store.transaction(() => {
       this.store.paused = true;
       for (const task of this.store.list()) {
-        if (task.status === "running" || task.status === "validating") this.stopTask(task.id, "paused");
+        if (activeTask(task)) this.stopTask(task.id, "paused");
       }
       this.store.event(null, "Parada global: fila suspensa e interrupção solicitada às tarefas ativas.", "warning");
     });
@@ -124,6 +144,82 @@ export class Scheduler {
     // Retry manual é uma nova autorização: zera ciclos e orçamento acumulado.
     this.prepareRetry(task, 0, true);
     this.store.event(id, `Nova tentativa autorizada. Sessão anterior: ${task.sessionId ?? "nenhuma"}.`);
+  }
+
+  async updateSelection(id: string, selection: SelectionEdit): Promise<Task> {
+    const task = this.store.get(id);
+    const validate = this.adapter.validateSelection?.bind(this.adapter);
+    if (task.mode !== "opencode" || task.mode !== this.mode || !validate) {
+      throw new HttpError(409, "Esta tarefa não permite alterar seleção de modelos.");
+    }
+    if (task.status === "cancelled" || (task.status === "completed" && !task.instructionsReady)) {
+      throw new HttpError(409, "A tarefa já foi encerrada.");
+    }
+    if (task.stopRequested) throw new HttpError(409, "A tarefa está sendo interrompida.");
+    if (task.status === "verifying") throw new HttpError(409, "Aguarde o verificador ou pause a tarefa para mudar a seleção.");
+    if (this.stopping || this.tickPromise) throw new HttpError(409, "O Autopilot está executando um ciclo; tente novamente em instantes.");
+
+    const checkCurrent = () => {
+      const current = this.store.get(id);
+      if (this.stopping || current.stopRequested || current.status !== task.status || current.sessionId !== task.sessionId
+        || current.instructionsReady !== task.instructionsReady || current.attempt !== task.attempt || current.cycles !== task.cycles) {
+        throw new HttpError(409, "A tarefa mudou durante a alteração da seleção.");
+      }
+    };
+    const work = Promise.resolve().then(async () => {
+      const pick = (key: "model" | "agent" | "verifierModel") =>
+        selection[key] === undefined ? task[key] : selection[key];
+      const parsed = selectionEditSchema.safeParse({
+        model: pick("model"), agent: pick("agent"), verifierModel: pick("verifierModel"),
+        subagents: selection.subagents ?? task.subagents ?? [],
+        subagentModels: selection.subagentModels ?? task.subagentModels ?? [],
+        maxParallelSubagents: selection.maxParallelSubagents ?? task.maxParallelSubagents ?? 3,
+      });
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues[0].message);
+      const input = parsed.data;
+      if (task.sessionId && (input.model === null || input.agent === null)) {
+        throw new HttpError(400, "Não é possível remover o modelo/agente de uma sessão ativa; escolha outro modelo.");
+      }
+      const model = input.model ?? undefined, agent = input.agent ?? undefined;
+      const verifierModel = input.verifierModel ?? undefined;
+      const subagents = [...new Set(input.subagents)], subagentModels = input.subagentModels ?? [];
+      const merged: TaskSelection = { model, agent, verifierModel, subagents, subagentModels, maxParallelSubagents: input.maxParallelSubagents };
+      try {
+        const orchestrator = { model, agent, subagents, subagentModels };
+        await validate(orchestrator, task.workspace);
+        for (const item of subagentModels) await validate({ model: item.model }, task.workspace);
+        if (verifierModel) await validate({ model: verifierModel }, task.workspace);
+      } catch (error) {
+        if (error instanceof ConfigurationError) throw new HttpError(400, error.message);
+        throw error;
+      }
+      checkCurrent();
+      if (task.sessionId && (task.status === "running" || task.status === "validating")
+        && this.adapter.switchSelection && (model !== task.model || agent !== task.agent)) {
+        try {
+          await this.adapter.switchSelection(task, { ...(model && { model }), ...(agent && { agent }) });
+        } catch (error) {
+          if (error instanceof ConfigurationError) throw new HttpError(400, error.message);
+          throw new HttpError(502, "Falha ao aplicar o modelo na sessão atual; tente novamente.");
+        }
+        checkCurrent();
+      }
+      const labels = { model: "modelo", agent: "agente", verifierModel: "verificador", subagents: "subagentes",
+        subagentModels: "modelos dos subagentes", maxParallelSubagents: "paralelismo" };
+      const describe = (value: TaskSelection[keyof TaskSelection]) => Array.isArray(value)
+        ? value.map(item => typeof item === "string" ? item : `${item.agent}: ${item.model}`).join(", ") || "nenhum"
+        : value ?? "padrão";
+      const changes = (Object.keys(labels) as (keyof TaskSelection)[])
+        .filter(key => describe(task[key]) !== describe(merged[key]))
+        .map(key => `${labels[key]}: ${describe(task[key])} → ${describe(merged[key])}`);
+      return this.store.transaction(() => {
+        const updated = this.store.update(id, merged);
+        this.store.event(id, `Seleção de modelos atualizada pelo usuário: ${changes.join("; ") || "sem alterações"}; sessão e consumo preservados. Subagentes/verificador valem a partir do próximo ciclo/etapa.`);
+        return updated;
+      });
+    });
+    this.tickPromise = work.then(() => {}, () => {});
+    try { return await work; } finally { this.tickPromise = undefined; }
   }
 
   updateLimits(id: string, limits: Partial<TaskLimits>) {
@@ -198,7 +294,7 @@ export class Scheduler {
       const item = current.instructionsQueue?.find(entry => entry.status === "pending");
       if (!item) return;
       const observed = this.store.update(task.id, {
-        tokens: Math.max(current.tokens, snapshot.tokens), costUsd: Math.max(current.costUsd, snapshot.costUsd),
+        ...consumption(current, snapshot),
       });
       const maxCycles = this.maxCycles(observed);
       const limit = this.limit(observed, true)
@@ -210,7 +306,7 @@ export class Scheduler {
       const hasPreviousBatch = current.instructionsQueue?.some(entry => entry.status === "completed");
       this.store.transaction(() => {
         this.store.update(task.id, {
-          status: "running", instructionsReady: false, recoverable: false,
+          status: "running", instructionsReady: false, recoverable: false, verifier: undefined,
           instructionsQueue: current.instructionsQueue!.map(entry => entry.id === item.id
             ? { ...entry, status: "running", startedAt: Date.now() } : entry),
           ...(!hasPreviousBatch ? { initialResult: current.result, initialValidationOutput: current.validationOutput } : {}),
@@ -254,7 +350,7 @@ export class Scheduler {
     if (task.mode !== "opencode" || task.mode !== this.mode || !this.adapter.continue) {
       throw new HttpError(409, "Esta tarefa não permite retomar a sessão no modo atual.");
     }
-    if (this.store.paused || this.store.list().some(t => t.status === "running" || t.status === "validating" || t.stopRequested)) {
+    if (this.store.paused || this.store.list().some(t => activeTask(t) || t.stopRequested)) {
       throw new HttpError(409, "Libere a fila e aguarde a tarefa ativa antes de retomar.");
     }
     // Own the scheduler slot throughout inspection/send: ticks cannot complete
@@ -268,11 +364,10 @@ export class Scheduler {
       if (current.status !== "paused" || current.stopRequested || this.store.paused || this.stopping) {
         throw new HttpError(409, "A tarefa ou a fila mudou durante a retomada.");
       }
-      const costUsd = Math.max(current.costUsd, snapshot.costUsd);
+      const { tokens, costUsd } = consumption(current, snapshot);
       if (current.maxCostUsd > 0 && (current.spentCostUsd ?? 0) + costUsd >= current.maxCostUsd) {
         throw new HttpError(409, "O limite de custo configurado foi atingido.");
       }
-      const tokens = Math.max(current.tokens, snapshot.tokens);
       if (!longRunning && current.maxTokens > 0 && (current.spentTokens ?? 0) + tokens >= current.maxTokens) {
         throw new HttpError(409, "Edite o limite de tokens antes de retomar.");
       }
@@ -284,6 +379,7 @@ export class Scheduler {
           ...(longRunning ? { maxTokens: 0, maxRuntimeMinutes: 480, maxCycles: (current.cycles ?? 0) + 100, autonomy: "full" as const } : {}),
           startedAt: Date.now(), lastActivityAt: Date.now(),
           tokens, costUsd, nextAttemptAt: null,
+          ...(!current.verifier?.verdict ? { verifier: undefined } : {}),
           recoverable: false,
         });
         this.store.event(id, longRunning
@@ -330,6 +426,7 @@ export class Scheduler {
       this.store.db.prepare("INSERT OR REPLACE INTO attempts VALUES (?, ?, ?)").run(task.id, task.attempt, JSON.stringify(task));
       this.store.update(task.id, {
         status: "pending", sessionId: null, promptId: null, dispatch: "prepared",
+        verifier: undefined, verifierUsage: undefined,
         startedAt: null, lastActivityAt: null, activityKey: "", tokens: 0, costUsd: 0,
         result: "", validationOutput: "", stopRequested: null, recoverable: false,
         instructionDispatch: undefined, instructionAwaitingActivity: false,
@@ -400,7 +497,7 @@ export class Scheduler {
     if (task.maxCostUsd > 0 && (task.spentCostUsd ?? 0) + task.costUsd >= task.maxCostUsd) return "Limite de custo observado.";
     // Waiting for the user's authorization is not agent inactivity: the
     // idle clock must not interrupt a session blocked on a human decision.
-    if (task.idleTimeoutMinutes > 0 && !awaitingInput && task.status !== "validating" && task.lastActivityAt
+    if (task.idleTimeoutMinutes > 0 && !awaitingInput && task.status !== "validating" && task.status !== "verifying" && task.lastActivityAt
       && now - task.lastActivityAt >= task.idleTimeoutMinutes * 60_000) return "Limite de inatividade atingido.";
   }
 
@@ -414,7 +511,7 @@ export class Scheduler {
   private async runTick() {
     const connectionBefore = `${this.connection.ok}:${this.connection.message}`;
     try {
-      const active = this.store.list().find(t => t.status === "running" || t.status === "validating" || t.stopRequested);
+      const active = this.store.list().find(t => activeTask(t) || t.stopRequested);
       if (active) {
         if (active.mode !== this.mode) {
           this.connection = { ok: false, message: `Há uma sessão ${active.mode} pendente. Reinicie nesse modo para reconciliá-la.` };
@@ -558,7 +655,7 @@ export class Scheduler {
       });
       this.validations.get(task.id)?.abort();
     }
-    if (task.status === "validating") return;
+    if (task.status === "validating" || task.status === "verifying" || this.validationJobs.has(task.id)) return;
     try {
       if (task.stopRequested) {
         this.interrupting = true;
@@ -570,7 +667,7 @@ export class Scheduler {
         const status = current.stopRequested ?? task.stopRequested;
         this.store.transaction(() => {
           this.store.update(task.id, {
-            status, stopRequested: null, tokens: snapshot.tokens, costUsd: snapshot.costUsd,
+            status, stopRequested: null, ...consumption(current, snapshot),
             result: snapshot.result || current.result,
             reason: current.reason === "Interrupção solicitada; aguardando confirmação."
               ? status === "cancelled" ? "Cancelada pelo usuário." : "Pausada pelo usuário."
@@ -591,7 +688,7 @@ export class Scheduler {
       const renewIdleClock = snapshot.awaitingInput
         && (!current.lastActivityAt || Date.now() - current.lastActivityAt > 30_000);
       task = this.store.update(task.id, {
-        tokens: snapshot.tokens, costUsd: snapshot.costUsd,
+        ...consumption(current, snapshot),
         // Persist the public partial result on every snapshot; never erase it
         // when a later page has no assistant text yet.
         result: snapshot.result || current.result,
@@ -685,7 +782,7 @@ export class Scheduler {
           return;
         }
       }
-      this.completeStage(task, this.mode === "demo" ? "Simulação concluída; nenhum teste foi executado." : "Sessão concluída; sem validação determinística configurada.");
+      this.maybeVerifyThenComplete(task, this.mode === "demo" ? "Simulação concluída; nenhum teste foi executado." : "Sessão concluída; sem validação determinística configurada.");
     } catch {
       if (this.interrupting) {
         this.interrupting = false;
@@ -707,6 +804,184 @@ export class Scheduler {
           this.store.event(task.id, "Conexão instável com o OpenCode. Sessão preservada; as tentativas continuam.", "warning");
         }
       }
+    }
+  }
+
+  private verifierSession(task: Task): Task {
+    return {
+      ...task, sessionId: task.verifier!.sessionId, promptId: task.verifier!.promptId,
+      model: task.verifierModel, agent: undefined, subagents: [], subagentModels: [], supervisionRole: "verifier",
+    };
+  }
+
+  private prepareVerifier(task: Task, validationOutput: string) {
+    const rounds = (task.verifier?.rounds ?? 0) + 1;
+    const reason = `Verificador independente acionado antes da conclusão (rodada ${rounds}).`;
+    return this.store.transaction(() => {
+      const next = this.store.update(task.id, {
+        status: "verifying", reason, validationOutput,
+        verifier: {
+          sessionId: `ses_${randomUUID().replaceAll("-", "")}`, promptId: `msg_${randomUUID().replaceAll("-", "")}`,
+          dispatch: "prepared", startedAt: Date.now(), rounds,
+          reason: task.verifier?.verdict === "rejected" ? `Reprovação anterior: ${task.verifier.reason}` : undefined,
+        },
+      });
+      this.store.event(task.id, reason);
+      return next;
+    });
+  }
+
+  private maybeVerifyThenComplete(task: Task, reason: string, validationOutput = task.validationOutput) {
+    if (this.mode === "demo" || !task.verifierModel) return this.completeStage(task, reason, validationOutput);
+    const prepared = this.prepareVerifier(task, validationOutput);
+    // Validation has released its slot; verification inherits the same deadline and stop handling.
+    const controller = new AbortController();
+    this.validations.set(task.id, controller);
+    this.armValidationTimeout(prepared, controller);
+    const job = this.verify(prepared, reason, controller.signal).finally(() => {
+      clearTimeout(this.validationTimers.get(task.id));
+      this.validationTimers.delete(task.id);
+      this.validations.delete(task.id);
+      this.validationJobs.delete(task.id);
+    });
+    this.validationJobs.set(task.id, job);
+  }
+
+  private recordVerifierUsage(task: Task, snapshot: SessionSnapshot) {
+    const previous = task.verifier!;
+    const tokens = Math.max(0, snapshot.tokens - (previous.tokens ?? 0));
+    const costUsd = Math.max(0, snapshot.costUsd - (previous.costUsd ?? 0));
+    if (!tokens && !costUsd && previous.tokens !== undefined) return;
+    this.store.update(task.id, {
+      tokens: task.tokens + tokens, costUsd: task.costUsd + costUsd,
+      verifierUsage: {
+        tokens: (task.verifierUsage?.tokens ?? 0) + tokens,
+        costUsd: (task.verifierUsage?.costUsd ?? 0) + costUsd,
+      },
+      verifier: { ...previous, tokens: (previous.tokens ?? 0) + tokens, costUsd: (previous.costUsd ?? 0) + costUsd },
+    });
+  }
+
+  private async pollVerifier(session: Task, signal: AbortSignal, check: () => Task) {
+    // A blocked inspect must not delay cancellation or shutdown. A late read has no side effects.
+    for (;;) {
+      check();
+      const snapshot = await new Promise<SessionSnapshot>((resolve, reject) => {
+        const abort = () => reject(signal.reason);
+        signal.addEventListener("abort", abort, { once: true });
+        this.adapter.inspect(session).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+      });
+      this.recordVerifierUsage(check(), snapshot);
+      check();
+      if (snapshot.awaitingInput) throw new ConfigurationError("Verificador solicitou intervenção em uma sessão somente leitura.");
+      if (snapshot.exists === false) throw new Error("Sessão do verificador não encontrada.");
+      if (!snapshot.active && snapshot.outcome) {
+        if (snapshot.outcome !== "succeeded" || !snapshot.received || snapshot.promptReceived === false) {
+          throw new Error("Sessão do verificador encerrada sem sucesso ou sem confirmação de entrega.");
+        }
+        return snapshot.latestResult ?? "";
+      }
+      await delay(2000, undefined, { signal });
+    }
+  }
+
+  private async verify(task: Task, completionReason: string, signal: AbortSignal) {
+    const { id } = task;
+    const check = () => {
+      const current = this.store.get(id);
+      signal.throwIfAborted();
+      if (current.stopRequested || this.stopping) throw new Error("Interrupção solicitada.");
+      const limit = this.limit(current);
+      if (limit) {
+        this.store.update(id, { stopRequested: "paused", reason: limit, recoverable: false });
+        throw new Error(limit);
+      }
+      return current;
+    };
+    const pause = (reason: string, recoverable = false) => {
+      const current = this.store.get(id);
+      this.store.transaction(() => {
+        this.store.update(id, {
+          status: current.stopRequested ?? "paused", stopRequested: null, reason,
+          recoverable: current.stopRequested ? current.recoverable : recoverable,
+          ...(!current.verifier?.verdict && !current.stopRequested ? {
+            verifier: { ...current.verifier!, dispatch: "done", verdict: "error", reason, endedAt: Date.now() },
+          } : {}),
+        });
+        this.store.event(id, reason, "warning");
+      });
+    };
+    let failure = "Não foi possível inventariar o projeto para o verificador.";
+    let transport = false;
+    try {
+      const workspace = await resolveWorkspace(this.workspaceRoot, task.workspace, this.allowAnyWorkspace);
+      check();
+      const hash = revision(workspace).hash;
+      transport = true;
+      const detail = await this.adapter.sessionDetail?.(task);
+      const bundle: VerifierBundle = {
+        objective: objective(task), instructions: task.instructionsMarkdown ?? "", result: task.result,
+        validationCommand: task.validationCommand, validationOutput: task.validationOutput,
+        diffs: detail?.diffs ?? [], diffsTruncated: detail?.diffsTruncated ?? true, revision: hash,
+      };
+      const prompt = buildVerifierPrompt(bundle);
+      if (!this.adapter.sendText) throw new ConfigurationError("Adaptador sem suporte ao verificador.");
+      for (;;) {
+        check();
+        transport = true;
+        const session = this.verifierSession(task);
+        const state = task.verifier!;
+        await this.adapter.create(session, { readOnly: true });
+        check();
+        this.store.update(id, { verifier: { ...state, dispatch: "sending" } });
+        await this.adapter.sendText(session, prompt);
+        check();
+        this.store.update(id, { verifier: { ...state, dispatch: "sent" } });
+        const reply = await this.pollVerifier(session, signal, check);
+        transport = false;
+        let verdict: ReturnType<typeof parseVerifierReply> | undefined;
+        try {
+          verdict = validateReferences(parseVerifierReply(reply), bundle);
+        } catch { /* Invalid replies never authorize completion or executor actions. */ }
+        failure = "O projeto mudou ou não pôde ser conferido durante a verificação.";
+        if (revision(workspace).hash !== hash) throw new Error(failure);
+        const current = check();
+        const outcome = verdict ? verdict.approved ? "approved" : "rejected" : "invalid";
+        const explanation = verdict ? redact(verdict.justification) : "Resposta ou referências inválidas.";
+        const settled = this.store.transaction(() => {
+          const updated = this.store.update(id, {
+            verifier: { ...current.verifier!, dispatch: "done", endedAt: Date.now(), verdict: outcome, reason: explanation },
+          });
+          if (verdict?.approved) {
+            this.store.event(id, `Verificador aprovou: ${explanation}`);
+            this.completeStage(updated, `${completionReason} · Verificador aprovou.`, task.validationOutput);
+          } else {
+            this.store.event(id, `Verificador ${verdict ? "reprovou" : "sem veredito válido"}: ${explanation}`, "warning");
+          }
+          return updated;
+        });
+        if (!verdict) {
+          if (state.rounds >= 3) return pause(`Verificador não produziu veredito válido após ${state.rounds} rodadas.`);
+          task = this.prepareVerifier(settled, task.validationOutput);
+          continue;
+        }
+        if (verdict.approved) return;
+        clearTimeout(this.validationTimers.get(id));
+        this.validations.delete(id);
+        this.store.update(id, { instructionAwaitingActivity: true });
+        const sent = await this.sendCycle(settled, "reparo após reprovação do verificador",
+          `O verificador independente reprovou a entrega: ${explanation}\nLacunas:\n${redact(verdict.gaps.join("\n"))}\n\nObjetivo: ${objective(task)}\nInstruções: ${task.instructionsMarkdown ?? ""}\nCorrija e valide dentro dos limites originais. Termine com AUTOPILOT_DONE somente ao concluir ou AUTOPILOT_CONTINUE se houver pendências.`);
+        if (!sent) return pause("Verificador reprovou e não há ciclos disponíveis.");
+        return;
+      }
+    } catch (error) {
+      try { await this.adapter.interrupt(this.verifierSession(task)); } catch { /* best effort */ }
+      const current = this.store.get(id);
+      if (current.stopRequested) {
+        return pause(current.reason === "Interrupção solicitada; aguardando confirmação." ? "Verificação interrompida." : current.reason);
+      }
+      if (error instanceof ConfigurationError) return pause(error.message);
+      pause(transport ? "Falha de comunicação com o verificador." : failure, transport && this.full(current));
     }
   }
 
@@ -734,7 +1009,6 @@ export class Scheduler {
       this.validations.delete(task.id);
       this.validationJobs.delete(task.id);
       const current = this.store.get(task.id);
-      const approved = result.ok && !current.stopRequested;
       // Autonomia total: validação reprovada vira reparo na mesma sessão;
       // aprovada mas agente sinalizou incompleto vira continuação.
       if (!current.stopRequested && this.full(current)) {
@@ -755,18 +1029,18 @@ export class Scheduler {
       }
       const settled = this.store.get(task.id);
       if (!settled.stopRequested && result.ok) {
-        this.completeStage(settled, "Validação aprovada.", result.output);
+        this.maybeVerifyThenComplete(settled, "Validação aprovada.", result.output);
         return;
       }
       this.store.transaction(() => {
         this.store.update(task.id, {
-          status: settled.stopRequested ?? (result.ok ? "completed" : "failed"),
+          status: settled.stopRequested ?? "failed",
           stopRequested: null, validationOutput: result.output,
           reason: settled.stopRequested
             ? settled.reason === "Interrupção solicitada; aguardando confirmação." ? "Validação interrompida pelo usuário." : settled.reason
-            : result.ok ? "Validação aprovada." : "Comando de validação falhou.",
+            : "Comando de validação falhou.",
         });
-        this.store.event(task.id, approved ? "Validação aprovada e resultado salvo." : "Validação encerrada sem aprovação.", approved ? "info" : "warning");
+        this.store.event(task.id, "Validação encerrada sem aprovação.", "warning");
       });
     }).catch(error => {
       clearTimeout(this.validationTimers.get(task.id));
@@ -786,7 +1060,7 @@ export class Scheduler {
     const remaining = Math.max(1, task.maxRuntimeMinutes * 60_000 - elapsed);
     this.validationTimers.set(task.id, setTimeout(() => {
       if (!this.store.get(task.id).stopRequested) {
-        this.store.update(task.id, { stopRequested: "paused", reason: "Tempo de validação esgotado." });
+        this.store.update(task.id, { stopRequested: "paused", reason: task.status === "verifying" ? "Tempo do verificador esgotado." : "Tempo de validação esgotado." });
       }
       controller.abort();
     }, remaining));

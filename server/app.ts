@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import type { ServerResponse } from "node:http";
-import type { Snapshot } from "../shared/types";
+import { verifierSummary, type Snapshot } from "../shared/types";
 import type { Store } from "./store";
 import type { Scheduler } from "./scheduler";
 import { resolveWorkspace } from "./workspace";
@@ -12,6 +12,7 @@ import { emptySessionDetail } from "./opencode-public";
 import { projectRoot } from "./config";
 import { parseSessionExport, SESSION_EXPORT_MAX_BYTES } from "../shared/session-export";
 import { supervisedRoutes } from "./supervised-routes";
+import { agentId, checkDelegation, modelId, parallelism, selectionEditSchema, subagentModels, subagents } from "./selection";
 
 const optionalSelection = (value: unknown) =>
   typeof value === "string" && !value.trim() ? undefined : value;
@@ -21,7 +22,7 @@ const taskSchema = z.object({
   dependsOnTaskId: z.string().uuid().optional(),
   // Optional when instructionsMarkdown (.md) carries the instructions.
   objective: z.string().trim().max(20_000).default(""),
-  instructionsMarkdown: z.string().max(100_000).default(""),
+  instructionsMarkdown: z.string().default(""),
   instructionsFileName: z.string().trim().max(255)
     .regex(/^[^\\/]*$/, "Nome de arquivo inválido.").default(""),
   // Raw `opencode export` JSON; parsed server-side, only the extracted
@@ -39,15 +40,14 @@ const taskSchema = z.object({
   maxTokens: z.union([z.literal(0), z.number().int().min(100).max(10_000_000)]).default(100_000),
   maxCostUsd: z.number().min(0).max(1000).default(2),
   validationCommand: z.string().trim().max(2000).default(""),
-  model: z.preprocess(optionalSelection, z.string().trim().max(200)
-    .regex(/^[^/\s]+\/[^\s]+$/, "Use provider/model.").optional()),
-  agent: z.preprocess(optionalSelection, z.string().trim().max(100)
-    .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "Agente inválido.").optional()),
-  subagents: z.array(z.string().trim().max(100)
-    .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "Subagente inválido."))
-    .max(8).default([]),
-  maxParallelSubagents: z.number().int().min(1).max(8).default(3),
+  model: z.preprocess(optionalSelection, modelId.optional()),
+  agent: z.preprocess(optionalSelection, agentId.optional()),
+  verifierModel: z.preprocess(optionalSelection, modelId.optional()),
+  subagents: subagents.default([]),
+  subagentModels: subagentModels.default([]),
+  maxParallelSubagents: parallelism.default(3),
 }).strict().superRefine((input, ctx) => {
+  checkDelegation(input, ctx);
   const markdown = input.instructionsMarkdown.trim();
   const sessionJson = input.sessionExportJson.trim();
   if (input.objective.length < 10 && markdown.length < 10 && !sessionJson) {
@@ -110,7 +110,7 @@ const limitsEditSchema = z.object({
 }).partial().strict().refine(input => Object.keys(input).length > 0, "Informe pelo menos um limite.");
 
 const instructionSchema = z.object({
-  text: z.string().trim().min(10).max(100_000),
+  text: z.string().trim().min(10),
   fileName: z.string().trim().max(255).regex(/^[^\\/\r\n]*$/, "Nome de arquivo inválido.").default(""),
 }).strict().refine(input => !input.fileName || /\.(md|markdown)$/i.test(input.fileName), "Use um arquivo .md ou .markdown.");
 
@@ -218,12 +218,16 @@ export function createApp(store: Store, scheduler: Scheduler) {
       + "base-uri 'none'; form-action 'self'");
     next();
   });
-  // An embedded JSON string can double in size through escaping. Only task
-  // creation needs this allowance; the parser enforces 64 MiB on the export.
-  const taskJson = express.json({ limit: 2 * SESSION_EXPORT_MAX_BYTES + 1024 * 1024 });
+  // Markdown-bearing routes have no application-level size ceiling. Session
+  // exports keep their separate content validation limit in taskSchema.
+  const markdownJson = express.json({ limit: Number.MAX_SAFE_INTEGER });
   const normalJson = express.json({ limit: "10mb" });
   app.use((req, res, next) => {
-    const parser = req.method === "POST" && req.path === "/api/tasks" ? taskJson : normalJson;
+    const markdownRoute = req.method === "POST" && (req.path === "/api/tasks"
+      || /^\/api\/tasks\/[^/]+\/instructions$/.test(req.path)
+      || req.path === "/api/supervised/queues"
+      || /^\/api\/supervised\/queues\/[^/]+\/files$/.test(req.path));
+    const parser = markdownRoute ? markdownJson : normalJson;
     parser(req, res, next);
   });
 
@@ -247,6 +251,8 @@ export function createApp(store: Store, scheduler: Scheduler) {
     if (scheduler.mode === "opencode" && scheduler.adapter.validateSelection) {
       try {
         await scheduler.adapter.validateSelection(input, scheduler.workspaceRoot);
+        for (const item of input.subagentModels) await scheduler.adapter.validateSelection({ model: item.model }, scheduler.workspaceRoot);
+        if (input.verifierModel) await scheduler.adapter.validateSelection({ model: input.verifierModel }, scheduler.workspaceRoot);
       } catch (error) {
         if (error instanceof ConfigurationError) throw new HttpError(400, error.message);
         throw error;
@@ -321,6 +327,10 @@ export function createApp(store: Store, scheduler: Scheduler) {
     scheduler.updateLimits(req.params.id, limitsEditSchema.parse(req.body));
     res.json({ ok: true });
   });
+  app.post("/api/tasks/:id/selection", async (req, res) => {
+    const task = await scheduler.updateSelection(req.params.id, selectionEditSchema.parse(req.body));
+    res.json({ ok: true, task });
+  });
   app.post("/api/tasks/:id/instructions", (req, res) => {
     const input = instructionSchema.parse(req.body);
     res.status(201).json(scheduler.addInstructions(req.params.id, input.text, input.fileName));
@@ -343,6 +353,9 @@ export function createApp(store: Store, scheduler: Scheduler) {
       ...(task.dependsOnTaskId ? [`Etapa anterior: ${task.dependsOnTaskId}`] : []),
       `Orquestrador: modelo ${task.model ?? "padrão configurado do Autopilot/OpenCode"} | agente ${task.agent ?? "padrão"}`,
       `Subagentes: ${task.subagents?.length ? task.subagents.join(", ") : "nenhum selecionado"} | Paralelismo máximo: ${task.maxParallelSubagents ?? 3}`,
+      ...(task.subagentModels?.length ? [`Modelos dos subagentes: ${task.subagentModels.map(item => `${item.agent}: ${item.model}`).join(", ")}`] : []),
+      `Modelo verificador: ${task.verifierModel ?? "não configurado"}`,
+      `Verificador: ${verifierSummary(task)}`,
       `Tentativa: ${task.attempt}/${task.maxAttempts || "ilimitado"} | Autonomia: ${task.autonomy ?? "full"} | Ciclos autônomos: ${task.cycles ?? 0}/${(task.maxCycles ?? task.maxAttempts) || "ilimitado"}`,
       `Limites da tarefa: ${task.maxRuntimeMinutes === 0 ? "tempo ilimitado" : `${task.maxRuntimeMinutes} min por janela de execução`}, ${task.maxTokens === 0 ? "sem teto de tokens" : `${task.maxTokens} tokens`} e ${task.maxCostUsd === 0 ? "custo ilimitado" : `US$ ${task.maxCostUsd}`} acumulados entre tentativas.`,
       `Tokens reportados: ${(task.spentTokens ?? 0) + task.tokens} | Custo reportado: US$ ${((task.spentCostUsd ?? 0) + task.costUsd).toFixed(4)}`,

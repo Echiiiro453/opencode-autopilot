@@ -99,6 +99,43 @@ const taskRecordSchema = z.object({
   recoverable: z.boolean().default(false),
   spentTokens: finite.default(0),
   spentCostUsd: finite.default(0),
+  generation: finite.default(0),
+  resume: z.object({
+    version: z.literal(1),
+    generation: finite,
+    attempt: finite,
+    instructionId: z.string().nullable(),
+    resumePhase: z.enum(["execution", "validation", "verification", "repair", "confirmation", "next_instructions", "reconciliation"]),
+    pauseCode: z.string().min(1),
+    executor: z.object({
+      sessionId: z.string().nullable(),
+      promptId: z.string().nullable(),
+      dispatch: z.enum(["prepared", "sending", "sent"]),
+      resultHash: z.string().optional(),
+      terminalConfirmed: z.boolean(),
+    }),
+    basis: z.object({
+      objectiveHash: z.string(),
+      revision: z.string().optional(),
+      validationCommand: z.string().optional(),
+      validationOutputHash: z.string().optional(),
+      validationSummary: z.object({
+        ok: z.boolean(),
+        exitCode: z.number().nullable().optional(),
+        cases: z.array(z.object({ name: z.string(), ok: z.boolean() })).optional(),
+        casesTruncated: z.boolean().optional(),
+        durationMs: z.number().optional(),
+      }).optional(),
+    }).optional(),
+    review: z.object({
+      model: z.string(),
+      rounds: finite,
+      invalidReviews: finite,
+      transportErrors: finite,
+      evidenceCollections: finite,
+    }).optional(),
+    savedAt: finite,
+  }).nullable().default(null),
 });
 
 const MAX_STORED_EVENTS = 1_000;
@@ -212,6 +249,7 @@ export class Store {
       verifierModel: input.verifierModel,
       evidenceExclusions: input.evidenceExclusions,
       retryContext: "", recoverable: false, spentTokens: 0, spentCostUsd: 0,
+      generation: 0, resume: null,
     };
     return this.transaction(() => {
       this.db.prepare("INSERT INTO tasks VALUES (?, ?)").run(task.id, JSON.stringify(task));
@@ -225,7 +263,10 @@ export class Store {
     const changes = Object.entries(patch).filter(([key, value]) =>
       key !== "id" && !Object.is(current[key as keyof Task], value));
     if (!changes.length) return current;
-    const task = { ...current, ...Object.fromEntries(changes), id, updatedAt: Date.now() };
+    // Monotonic generation: every persisted change invalidates previews of
+    // phase-resume actions captured before it.
+    const task = { ...current, ...Object.fromEntries(changes), id,
+      updatedAt: Date.now(), generation: (current.generation ?? 0) + 1 };
     const entries: ReportEntry[] = [];
     const base = { at: task.updatedAt, attempt: task.attempt };
     if (task.status === "paused" && current.status !== task.status) {

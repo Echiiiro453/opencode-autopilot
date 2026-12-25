@@ -111,14 +111,36 @@ Por padrão, as tarefas só aceitam pastas existentes dentro de `WORKSPACE_ROOT`
 ### Estados e recuperação
 
 ```text
-pendente → executando → validando (opcional) → concluída
-                    ↘ pausada / falha / cancelada
-pausada ou falha → nova tentativa (automática na autonomia total; manual na supervisionada)
+pendente → executando → validando (opcional) → verificando (opcional) → concluída
+                     ↘ pausada / falha / cancelada
+pausada → decisão por fase: continuar · repetir somente a validação · repetir somente a revisão · configurar validação · nova sessão
 ```
 
 Se a conexão cair, a fila aguarda reconciliação da mesma sessão. Um envio de resultado incerto não é repetido na mesma sessão: na autonomia total, depois da interrupção confirmada, a tarefa volta para a fila como nova tentativa com backoff e contexto, sem reenviar o objetivo à sessão antiga. **Liberar fila** inicia pendências; **Nova tentativa** inicia outra sessão manualmente, dentro do máximo autorizado.
 
-Uma reinicialização durante validação não repete o comando: na autonomia total a tarefa é marcada recuperável e volta para a fila (a nova tentativa confere o estado antes de repetir); na supervisionada, pausa a tarefa e a fila para revisão. Em encerramento normal, os validadores recebem cancelamento e apenas a tarefa ativa é pausada — a fila não fica pausada globalmente após o restart e, na autonomia total, a tarefa ativa é retomada automaticamente. Em encerramento forçado do processo/máquina, confira processos externos antes de liberar a fila.
+### Retomada por fase (tarefa clássica pausada)
+
+Toda pausa de tarefa clássica grava um **checkpoint versionado** (`resume`) com a fase em que parou (execução, validação, verificação, reparo, confirmação, próximas instruções), o código da causa, a identidade do executor e as provas vigentes (revisão do projeto, hash da saída de validação, resumo do comando e contadores do revisor). O checkpoint entra na mesma transação das transições e sobrevive a reinícios; registros anteriores à migração reabrem com `resume: null` e sem prova inventada.
+
+A prévia `GET /api/tasks/:id/resume-plan` devolve a fase salva, a recomendação, os motivos legíveis e as ações disponíveis — sem criar sessão, sem rodar teste e sem alterar o projeto. A ação `POST /api/tasks/:id/resume-phase` executa a escolha com `requestId` idempotente e `expectedAttempt`/`expectedGeneration` da prévia; prévia vencida responde **409** com orientação para atualizar. `verify_only` nunca vira retry, execução de comando ou reparo silenciosamente.
+
+- **Continuar de onde parou** executa a decisão segura da fase: entrega incompleta continua o executor na mesma sessão; entrega concluída com prova de validação válida repete somente a revisão; parecer válido reprovando vira reparo direcionado na mesma sessão, sempre com autorização explícita.
+- **Repetir somente a validação** roda o comando autorizado uma vez, grava o resultado e devolve o controle ao operador; falha registra a saída sem disparar reparo por conta própria. Mudar o comando em **Configurar validação** invalida a prova antiga e exige autorização explícita do operador — comando extraído de Markdown, parecer ou arquivo do executor nunca é autorização.
+- **Repetir somente a verificação** abre o revisor isolado e somente leitura com a prova atual, sem chamar o executor nem repetir validação; veto registrado pausa com o reparo disponível como ação explícita.
+- **Iniciar nova sessão** é sempre escolha explícita com confirmação de impacto (a sessão atual é arquivada, a tentativa incrementa uma vez, o histórico e o consumo permanecem).
+- **Retomar por 8h** continua funcionando como extensão de janela seguida da mesma decisão por fase.
+
+Na autonomia total, pausas recuperáveis voltam sozinhas pela mesma decisão de fase: validação interrompida repete somente o comando autorizado; verificação interrompida repete somente a revisão; nunca abrem outra sessão de implementação por conta própria. Uma pausa manual nunca vira retomada automática, mesmo após reinício do serviço.
+
+O revisor conserva os contadores (`rounds`, respostas inválidas, erros de transporte, coletas de evidência) no checkpoint: a retomada não zera o limite que pausou a tarefa. Divergência no projeto é registrada como `workspace_changed` com diagnóstico limitado e sanitizado (arquivos modificados/adicionados/removidos), distinta de `workspace_read_error`; nenhuma aprovação acontece com prova de revisão obsoleta.
+
+A revisão retomada consome tokens próprios (exibidos separadamente) e não exige ciclos de executor restantes. O Telegram anuncia as transições confirmadas pelo banco uma vez por operação ("Revisão retomada · executor preservado", "Validação retomada"), sem conteúdo do objetivo, código ou caminhos privados.
+
+### Estados e recuperação (detalhes)
+
+Se a conexão cair, a fila aguarda reconciliação da mesma sessão. Um envio de resultado incerto não é repetido na mesma sessão: na autonomia total, depois da interrupção confirmada, a tarefa volta para a fila como nova tentativa com backoff e contexto, sem reenviar o objetivo à sessão antiga. **Liberar fila** inicia pendências; **Nova tentativa** inicia outra sessão manualmente, dentro do máximo autorizado.
+
+Uma reinicialização durante validação não dispara dois comandos: a pausa grava o checkpoint por fase e a recuperação automática (autonomia total) repete somente o comando autorizado uma vez; na supervisionada, pausa a tarefa e a fila para revisão. Uma reinicialização durante a verificação preserva a referência do revisor, o resultado e as provas; a retomada repete somente a revisão, sem reutilizar a sessão antiga do revisor. Em encerramento normal, os validadores recebem cancelamento e apenas a tarefa ativa é pausada — a fila não fica pausada globalmente após o restart e, na autonomia total, a tarefa ativa é retomada automaticamente. Em encerramento forçado do processo/máquina, confira processos externos antes de liberar a fila.
 
 Modelo ou agente desconhecido é rejeitado na criação quando o catálogo do OpenCode pode ser lido (e revalidado na execução), com o motivo específico na tarefa — esse erro de configuração não entra no retry automático. Aguardar autorização ou resposta não conta como inatividade; na autonomia total, permissão/formulário é resolvido no ciclo seguinte e inatividade vira um empurrão de continuação antes de qualquer pausa.
 

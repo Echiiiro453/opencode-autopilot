@@ -7,10 +7,16 @@ const causes = {
   veto: "reparo após veto do verificador", test: "reparo após falha de validação",
   continuation: "continuação solicitada", resume: "retomada", retry: "nova tentativa",
   confirmation: "confirmação de conclusão", instructions: "instruções adicionais",
+  review: "revisão retomada · executor preservado", validation: "validação retomada",
 };
 function returnCause(task: Task, from?: Task["status"]): TaskUpdate["cause"] {
+  if (from === "paused") {
+    // Phase-aware transitions confirmed by the persisted checkpoint.
+    if (task.status === "verifying" && task.resume?.resumePhase === "verification") return "review";
+    if (task.status === "validating" && task.resume?.resumePhase === "validation") return "validation";
+    return "resume";
+  }
   if (task.status !== "running" || from === "pending") return;
-  if (from === "paused") return "resume";
   if (from === "completed") return "instructions";
   if (from === "verifying" && task.verifier?.verdict === "rejected") return "veto";
   if (from === "validating" && task.reason?.startsWith("Autonomia total: reparo automático")) return "test";

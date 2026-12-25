@@ -26,6 +26,60 @@ export type Mode = "demo" | "opencode";
 /** full = o Autopilot decide e se recupera sozinho; supervised = espera o usuário. */
 export type Autonomy = "full" | "supervised";
 
+/** Phase in which a paused task stopped; drives phase-aware resume decisions. */
+export type ResumePhase =
+  | "execution" | "validation" | "verification" | "repair"
+  | "confirmation" | "next_instructions" | "reconciliation";
+
+/** Summary of a finished validation run, without the raw output text. */
+export interface ValidationSummaryView {
+  ok: boolean;
+  exitCode?: number | null;
+  cases?: { name: string; ok: boolean }[];
+  casesTruncated?: boolean;
+  durationMs?: number;
+}
+
+/**
+ * Persistent checkpoint of where a classic task stopped, written in the same
+ * transaction as the state transition. Session/prompt identity stays on Task
+ * (single source of truth); the checkpoint only mirrors it for verification.
+ */
+export interface ResumeCheckpoint {
+  version: 1;
+  /** Task generation at the moment the checkpoint was written. */
+  generation: number;
+  attempt: number;
+  instructionId: string | null;
+  resumePhase: ResumePhase;
+  /** Stable machine code of the pause cause; never derived from reason text. */
+  pauseCode: string;
+  executor: {
+    sessionId: string | null;
+    promptId: string | null;
+    dispatch: "prepared" | "sending" | "sent";
+    resultHash?: string;
+    terminalConfirmed: boolean;
+  };
+  basis?: {
+    objectiveHash: string;
+    revision?: string;
+    validationCommand?: string;
+    validationOutputHash?: string;
+    validationSummary?: ValidationSummaryView;
+  };
+  /** Durable verifier counters, so a resumed review keeps its budgets. */
+  review?: {
+    model: string;
+    rounds: number;
+    invalidReviews: number;
+    transportErrors: number;
+    evidenceCollections: number;
+  };
+  savedAt: number;
+}
+
+
 export interface TaskInstruction {
   id: string;
   text: string;
@@ -127,6 +181,10 @@ export interface Task {
   /** Consumo acumulado das tentativas anteriores (orçamento total da tarefa). */
   spentTokens?: number;
   spentCostUsd?: number;
+  /** Monotonic counter bumped on every persisted change; preconditions for phase actions. */
+  generation?: number;
+  /** Phase-aware checkpoint of where a paused task stopped (version 1). */
+  resume?: ResumeCheckpoint | null;
 }
 
 export interface AuditEvent {

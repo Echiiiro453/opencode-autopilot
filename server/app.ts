@@ -333,6 +333,25 @@ export function createApp(store: Store, scheduler: Scheduler) {
     await scheduler.resumeTask(req.params.id);
     res.json({ ok: true });
   });
+  // Phase-aware resume: deterministic preview shared by the panel and recovery.
+  app.get("/api/tasks/:id/resume-plan", async (req, res) => {
+    res.json(await scheduler.resumePlan(req.params.id));
+  });
+  app.post("/api/tasks/:id/resume-phase", async (req, res) => {
+    const input = z.object({
+      action: z.enum(["continue", "verify_only", "validate_only", "new_session"]),
+      requestId: z.string().uuid(),
+      expectedAttempt: z.number().int().min(0),
+      expectedGeneration: z.number().int().min(0),
+    }).strict().parse(req.body);
+    res.json(await scheduler.resumePhase(req.params.id, input));
+  });
+  // D3: operator-configured validation command on a paused task.
+  app.post("/api/tasks/:id/validation", (req, res) => {
+    const input = z.object({ command: z.string().trim().min(1).max(2000) }).strict().parse(req.body);
+    scheduler.configureValidation(req.params.id, input.command);
+    res.json({ ok: true });
+  });
   app.post("/api/tasks/:id/limits", (req, res) => {
     scheduler.updateLimits(req.params.id, limitsEditSchema.parse(req.body));
     res.json({ ok: true });

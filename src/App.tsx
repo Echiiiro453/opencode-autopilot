@@ -33,15 +33,15 @@ const navigation = [
 const unreachable = "Não foi possível falar com o servidor do Autopilot. Verifique se ele está em execução.";
 const focusable = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
 
-async function post(path: string, body = {}) {
+async function post<T = unknown>(path: string, body = {}): Promise<T> {
   let response: Response;
   try {
     response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   } catch { throw new Error(unreachable); }
-  // Erros da API chegam como JSON; resposta sem JSON (proxy do Vite, HTML etc.) significa que o Autopilot não atendeu.
-  const data = await response.json().catch(() => undefined) as { error?: unknown } | undefined;
-  if (!response.ok) throw new Error(typeof data?.error === "string" && data.error ? data.error : unreachable);
-  return data;
+  // Erros da API chegam como JSON ({ error } ou { message }); resposta sem JSON (proxy do Vite, HTML etc.) significa que o Autopilot não atendeu.
+  const data = await response.json().catch(() => undefined) as { error?: unknown; message?: unknown } | undefined;
+  if (!response.ok) throw new Error(typeof data?.error === "string" && data.error ? data.error : typeof data?.message === "string" && data.message ? data.message : unreachable);
+  return data as T;
 }
 
 /** GET com as mesmas mensagens amigáveis do post; `signal` descarta a resposta quando o modal já fechou. */
@@ -53,8 +53,8 @@ async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
     if (signal?.aborted) throw error;
     throw new Error(unreachable);
   }
-  const data = await response.json().catch(() => undefined) as { error?: unknown } | undefined;
-  if (!response.ok) throw new Error(typeof data?.error === "string" && data.error ? data.error : unreachable);
+  const data = await response.json().catch(() => undefined) as { error?: unknown; message?: unknown } | undefined;
+  if (!response.ok) throw new Error(typeof data?.error === "string" && data.error ? data.error : typeof data?.message === "string" && data.message ? data.message : unreachable);
   return data as T;
 }
 
@@ -171,6 +171,9 @@ function Dialog({ onClose, busy = false, label, describedBy, className = "", chi
     if (scrollbar > 0) document.body.style.paddingRight = `${scrollbar}px`;
     (dialog.querySelector<HTMLElement>("[data-autofocus]") ?? dialog).focus();
     const keydown = (event: KeyboardEvent) => {
+      // Com um diálogo sobre outro (ex.: configurar validação sobre o detalhe), só o de cima responde ao teclado.
+      const backdrops = document.querySelectorAll(".modal-backdrop");
+      if (dialog.parentElement !== backdrops.item(backdrops.length - 1)) return;
       if (event.key === "Escape") {
         if (busyRef.current) return; // operação em andamento: não fechar e perder o retorno
         if (event.target instanceof HTMLSelectElement) return; // primeiro fecha o menu nativo; o modal fecha no próximo Escape
@@ -185,9 +188,12 @@ function Dialog({ onClose, busy = false, label, describedBy, className = "", chi
     document.addEventListener("keydown", keydown);
     return () => {
       document.removeEventListener("keydown", keydown);
-      root?.removeAttribute("inert");
-      document.body.style.overflow = overflow;
-      document.body.style.paddingRight = paddingRight;
+      // Fechar um diálogo interno não libera a página enquanto o diálogo de baixo continua aberto.
+      if (document.querySelectorAll(".modal-backdrop").length <= 1) {
+        root?.removeAttribute("inert");
+        document.body.style.overflow = overflow;
+        document.body.style.paddingRight = paddingRight;
+      }
       if (opener?.isConnected) opener.focus();
       else document.querySelector<HTMLElement>(".heading-actions .primary")?.focus(); // o disparador sumiu (ex.: estado vazio após criar)
     };
@@ -594,6 +600,24 @@ const tabs: { id: TabId; label: string; icon: typeof FileText }[] = [
   { id: "changes", label: "Alterações", icon: FileDiff }, { id: "permissions", label: "Autorizações", icon: ShieldAlert },
 ];
 
+type ResumePhaseName = "execution" | "validation" | "verification" | "repair" | "confirmation" | "next_instructions" | "reconciliation";
+type ResumePlanActionName = "continue" | "verify_only" | "validate_only" | "configure_validation" | "new_session";
+type ResumePhasePostAction = Exclude<ResumePlanActionName, "configure_validation">;
+interface ResumePlanAction { action: ResumePlanActionName; available: boolean; reason?: string }
+interface ResumePlan {
+  taskId: string; status: TaskStatus; attempt: number; generation: number;
+  savedPhase: ResumePhaseName | null; pauseCode: string | null; checkpointStale: boolean; terminalConfirmed: boolean;
+  executorSessionAvailable: boolean; validationRequired: boolean; validationConfigured: boolean; validationValid: boolean;
+  workspaceChecked: boolean; workspaceChanged: boolean | null; workspaceError: string | null;
+  verifierConfigured: boolean; verifierVerdict?: "approved" | "rejected" | "invalid" | "error"; reviewRounds: number;
+  recommendation: "continue" | "verify_only" | "validate_only" | "configure_validation" | "new_session" | "repair" | "reconcile" | "none";
+  reasons: string[]; actions: ResumePlanAction[];
+}
+const resumePhaseLabels: Record<ResumePhaseName, string> = {
+  execution: "execução", validation: "validação", verification: "verificação", repair: "reparo",
+  confirmation: "confirmação", next_instructions: "próximas instruções", reconciliation: "reconciliação",
+};
+
 /** Estado compartilhado das abas que dependem da sessão: carregando, erro com "tentar novamente" ou conteúdo. */
 function SessionState({ error, retry }: { error: string; retry: () => void }) {
   return error
@@ -636,22 +660,145 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
   const [instructionFile, setInstructionFile] = useState("");
   const [instructionError, setInstructionError] = useState("");
   const [instructionBusy, setInstructionBusy] = useState(false);
+  const [resumePlan, setResumePlan] = useState<ResumePlan>();
+  const [resumePlanLoading, setResumePlanLoading] = useState(false);
+  const [resumePlanError, setResumePlanError] = useState("");
+  const [resumeBusy, setResumeBusy] = useState(false);
+  const [validationDialogOpen, setValidationDialogOpen] = useState(false);
+  const [validationCommand, setValidationCommand] = useState("");
+  const [newSessionDialogOpen, setNewSessionDialogOpen] = useState(false);
+  const [resumeDialogError, setResumeDialogError] = useState("");
+  const resumeInFlight = useRef(false);
   const canEditLimits = task.status !== "cancelled" && (task.status !== "completed" || task.instructionsReady);
   const [replying, setReplying] = useState<string>();
   const [handled, setHandled] = useState<Record<string, "once" | "reject">>({});
   const [replyError, setReplyError] = useState<{ id: string; message: string }>();
   const [refreshKey, setRefreshKey] = useState(0);
   const { session, updatedAt, error: sessionError } = useSession(task, refreshKey);
-  const label = useId(), ids = useId();
-  const tabButtons = useRef<Record<string, HTMLButtonElement | null>>({});
+  const label = useId(), ids = useId(), validationLabel = useId(), newSessionLabel = useId();  const tabButtons = useRef<Record<string, HTMLButtonElement | null>>({});
   const refresh = () => setRefreshKey(key => key + 1);
   const pending = (session?.permissions ?? []).filter(request => !handled[request.id]);
   const counts: Record<TabId, number> = { result: 0, chat: session?.messages.length ?? 0, changes: session?.diffs.length ?? 0, permissions: pending.length };
   const automatic = isActive(task) || pending.length > 0;
   const messages = session ? [...session.messages].sort((a, b) => a.createdAt - b.createdAt) : [];
+  const canResumeByPhase = task.status === "paused" && !task.stopRequested && task.mode === "opencode";
+  const resumePlanForTask = resumePlan?.taskId === task.id ? resumePlan : undefined;
+  const resumeDisabled = busy || savingLimits || savingSelection || resumeBusy || resumePlanLoading;
+  const hasResumeSession = Boolean(task.sessionId && task.dispatch === "sent");
+  const planAction = (action: ResumePlanActionName) => resumePlanForTask?.actions.find(item => item.action === action);
+  const continueAction = planAction("continue");
+  const lastResumeReason = resumePlanForTask?.reasons.at(-1) ?? "";
+  async function refreshResumePlan(signal?: AbortSignal) {
+    if (!canResumeByPhase) return undefined;
+    setResumePlanLoading(true);
+    if (!signal?.aborted) setResumePlanError("");
+    try {
+      const plan = await get<ResumePlan>(`/api/tasks/${encodeURIComponent(task.id)}/resume-plan`, signal);
+      if (!signal?.aborted) { setResumePlan(plan); setResumePlanError(""); }
+      return plan;
+    } catch (e) {
+      if (!signal?.aborted && (e as Error).name !== "AbortError") setResumePlanError((e as Error).message);
+      return undefined;
+    } finally {
+      if (!signal?.aborted) setResumePlanLoading(false);
+    }
+  }
+  useEffect(() => {
+    if (!canResumeByPhase) {
+      setResumePlan(undefined); setResumePlanError(""); setResumePlanLoading(false);
+      setValidationDialogOpen(false); setNewSessionDialogOpen(false);
+      return;
+    }
+    const controller = new AbortController();
+    void refreshResumePlan(controller.signal);
+    return () => controller.abort();
+    // Carrega ao abrir o detalhe (e quando a tarefa entra em pausa); trocar de aba não recarrega.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [task.id, canResumeByPhase]);
+  function openValidationDialog() {
+    if (resumeBusy) return;
+    setValidationCommand(task.validationCommand ?? "");
+    setResumeDialogError("");
+    setValidationDialogOpen(true);
+  }
+  function openNewSessionDialog() {
+    if (resumeBusy) return;
+    setResumeDialogError("");
+    setNewSessionDialogOpen(true);
+  }
+  async function runResumePhase(action: ResumePhasePostAction, fromNewSessionDialog = false) {
+    const plan = resumePlanForTask;
+    if (!plan || resumeInFlight.current || resumeBusy || busy || savingLimits || savingSelection) return;
+    const availability = plan.actions.find(item => item.action === action);
+    if (availability && !availability.available) {
+      const message = availability.reason || "Esta ação não está disponível na prévia atual.";
+      if (fromNewSessionDialog) setResumeDialogError(message); else setError(message);
+      await refreshResumePlan();
+      return;
+    }
+    resumeInFlight.current = true;
+    setResumeBusy(true); setError(""); setNotice(""); setResumeDialogError("");
+    try {
+      const result = await post<{ ok: true; replayed?: true }>(`/api/tasks/${encodeURIComponent(task.id)}/resume-phase`, {
+        action, requestId: crypto.randomUUID(), expectedAttempt: plan.attempt, expectedGeneration: plan.generation,
+      });
+      if (action === "new_session") setNewSessionDialogOpen(false);
+      setNotice(result?.replayed ? "operação já aplicada." : {
+        continue: "Retomada solicitada: a tarefa continua de onde parou.",
+        verify_only: "Verificação solicitada novamente, sem repetir a execução.",
+        validate_only: "Validação solicitada novamente, sem repetir a execução.",
+        new_session: "Nova sessão solicitada: uma nova tentativa começa do zero.",
+      }[action]);
+      refresh();
+      await refreshResumePlan();
+    } catch (e) {
+      const message = (e as Error).message;
+      if (fromNewSessionDialog) setResumeDialogError(message); else setError(message);
+      await refreshResumePlan();
+    } finally {
+      resumeInFlight.current = false;
+      setResumeBusy(false);
+    }
+  }
+  async function saveValidation(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const command = validationCommand.trim();
+    if (!command || resumeInFlight.current || resumeBusy || busy) return;
+    resumeInFlight.current = true;
+    setResumeBusy(true); setResumeDialogError(""); setError(""); setNotice("");
+    try {
+      await post(`/api/tasks/${encodeURIComponent(task.id)}/validation`, { command });
+      setValidationDialogOpen(false);
+      setNotice("Comando de validação salvo. A prévia de retomada foi recalculada.");
+      await refreshResumePlan();
+    } catch (e) {
+      setResumeDialogError((e as Error).message);
+      await refreshResumePlan();
+    } finally {
+      resumeInFlight.current = false;
+      setResumeBusy(false);
+    }
+  }
+  function renderPlanAction(action: ResumePlanActionName, actionLabel: string, primary = false) {
+    const availability = planAction(action);
+    const unavailable = !resumePlanForTask || !availability?.available;
+    const title = availability?.reason ?? (!resumePlanForTask
+      ? resumePlanLoading ? "Carregando a prévia de retomada…" : resumePlanError || "Prévia de retomada ainda não carregada."
+      : !availability ? "Ação indisponível nesta prévia." : undefined);
+    const onClick = action === "configure_validation" ? openValidationDialog
+      : action === "new_session" ? openNewSessionDialog
+      : () => void runResumePhase(action);
+    return <button type="button" className={`button ${primary ? "primary" : "secondary"}`} disabled={resumeDisabled || unavailable} title={title} onClick={onClick}>{primary && <Play size={14} />}{actionLabel}</button>;
+  }
   async function run(path: string) {
     setError("");
-    setError(await onAction(path));
+    const message = await onAction(path);
+    setError(message);
+    refresh();
+    if (canResumeByPhase) {
+      if (!message && (path.endsWith("/cancel") || path.endsWith("/retry"))) setResumePlan(undefined);
+      else await refreshResumePlan();
+    }
   }
   async function saveSelection(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -667,6 +814,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
         ...(data.has("maxParallelSubagents") ? { maxParallelSubagents: Number(data.get("maxParallelSubagents")) } : {}),
       });
       setEditingSelection(false);
+      if (canResumeByPhase) await refreshResumePlan();
       setNotice("Seleção salva. Modelo/agente aplicados à sessão atual quando possível; subagentes e verificador valem a partir do próximo ciclo/etapa. Sessão e consumo preservados.");
     } catch (e) { setError((e as Error).message); } finally { setSavingSelection(false); }
   }
@@ -679,7 +827,8 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
     try {
       await post(`/api/tasks/${task.id}/limits`, limits);
       setEditingLimits(false);
-      setNotice("Limites salvos. Sessão e consumo preservados. Se a tarefa já estiver pausada, use Retomar sessão.");
+      if (canResumeByPhase) await refreshResumePlan();
+      setNotice("Limites salvos. Sessão e consumo preservados. Se a tarefa já estiver pausada, use a retomada por fase abaixo.");
     } catch (e) { setError((e as Error).message); } finally { setSavingLimits(false); }
   }
   async function loadInstructionFile(file?: File) {
@@ -702,6 +851,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
     try {
       await post(`/api/tasks/${task.id}/instructions`, { text: instructionText, fileName: instructionFile });
       setAddingInstructions(false); setInstructionText(""); setInstructionFile("");
+      if (canResumeByPhase) await refreshResumePlan();
       setNotice("Instruções adicionadas à tarefa atual. Serão executadas na mesma sessão quando a etapa atual terminar.");
     } catch (e) { setInstructionError((e as Error).message); } finally { setInstructionBusy(false); }
   }
@@ -712,6 +862,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
       setHandled(current => ({ ...current, [request.id]: answer }));
       setNotice(answer === "once" ? "Permissão aprovada uma vez. A sessão segue assim que o OpenCode registrar a resposta." : "Solicitação rejeitada.");
       refresh(); // relê a sessão agora; o pedido some da lista e a atualização automática continua se houver outros
+      if (canResumeByPhase) await refreshResumePlan();
     } catch (e) {
       setReplyError({ id: request.id, message: (e as Error).message });
     } finally { setReplying(undefined); }
@@ -726,7 +877,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
   const empty = task.mode === "demo"
     ? { chat: "No modo demo não há conversa: a tarefa é simulada e nenhuma IA é chamada.", changes: "No modo demo nenhum arquivo é alterado." }
     : { chat: task.status === "pending" ? "A conversa aparece quando a sessão começar." : "O OpenCode ainda não registrou mensagens nesta sessão.", changes: task.status === "pending" ? "As alterações aparecem quando o agente editar arquivos." : "O OpenCode ainda não registrou alterações de arquivos nesta sessão." };
-  return <Dialog onClose={onClose} busy={busy || savingLimits || savingSelection || instructionBusy || !!replying} label={label} className="detail-modal"><div className="modal-heading"><div><div className="heading-meta"><Badge status={task.status} /><span className={`session-tag ${task.mode}`}>{task.mode === "demo" ? "Simulação" : "Sessão real"}</span></div><h2 id={label}>{task.title}</h2><p className="break">{task.workspace}</p></div><button className="icon-button" aria-label="Fechar" disabled={busy || savingLimits || savingSelection || instructionBusy || !!replying} onClick={onClose}><X size={20} /></button></div>
+  return <Dialog onClose={onClose} busy={busy || savingLimits || savingSelection || instructionBusy || !!replying || resumeBusy || validationDialogOpen || newSessionDialogOpen} label={label} className="detail-modal"><div className="modal-heading"><div><div className="heading-meta"><Badge status={task.status} /><span className={`session-tag ${task.mode}`}>{task.mode === "demo" ? "Simulação" : "Sessão real"}</span></div><h2 id={label}>{task.title}</h2><p className="break">{task.workspace}</p></div><button className="icon-button" aria-label="Fechar" disabled={busy || savingLimits || savingSelection || instructionBusy || !!replying || resumeBusy || validationDialogOpen || newSessionDialogOpen} onClick={onClose}><X size={20} /></button></div>
     {pending.length > 0 && tab !== "permissions" && <div className="detail-alert" role="alert"><ShieldAlert size={18} /><div><strong>A sessão aguarda {pending.length === 1 ? "uma autorização" : `${pending.length} autorizações`}.</strong><span>{task.autonomy === "supervised" ? "Decida cada pedido para o agente continuar." : "Autonomia total: será aprovado automaticamente no próximo ciclo."}</span></div><button className="button secondary" onClick={() => setTab("permissions")}>Revisar</button></div>}
     <div className="tabs" role="tablist" aria-label="Detalhes da tarefa">{tabs.map((item, index) => <button key={item.id} ref={element => { tabButtons.current[item.id] = element; }} role="tab" type="button" id={`${ids}-tab-${item.id}`} className="tab" aria-selected={tab === item.id} aria-controls={`${ids}-panel-${item.id}`} tabIndex={tab === item.id ? 0 : -1} onClick={() => setTab(item.id)} onKeyDown={event => tabKeys(event, index)}>
       <item.icon size={14} />{item.label}{counts[item.id] > 0 && <b className={`tab-count ${item.id === "permissions" ? "alert" : ""}`}>{counts[item.id]}</b>}</button>)}
@@ -766,7 +917,6 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
         <details><summary>{index + 1}. {item.fileName || "Instruções em texto"} — {{ pending: "Aguardando", running: "Em execução", completed: "Concluídas", cancelled: "Removidas" }[item.status]}</summary><pre>{item.text}</pre>{item.result && <pre>{item.result}</pre>}</details>
         {item.status === "pending" && <button type="button" className="link-button" disabled={busy} onClick={() => void run(`/api/tasks/${task.id}/instructions/${item.id}/cancel`)}>Remover da fila</button>}
       </li>)}</ol></section>}
-      {task.status === "paused" && task.mode === "opencode" && task.sessionId && task.dispatch === "sent" && <div className="notice"><div>Retome a mesma sessão com os limites salvos, ou aplique o perfil de mais 8h e 100 ciclos. O consumo é preservado.</div><button className="button secondary" disabled={busy || savingLimits || !!task.stopRequested} onClick={() => void run(`/api/tasks/${task.id}/resume`)}><Play size={14} />Retomar sessão</button><button className="button secondary" disabled={busy || savingLimits || !!task.stopRequested} onClick={() => void run(`/api/tasks/${task.id}/resume-long`)}>Retomar por 8h</button></div>}
       {session?.awaitingForms && <div className="notice" role="status">{task.autonomy === "supervised" ? "O agente aguarda o preenchimento de um formulário no próprio OpenCode." : "Autonomia total: o formulário será respondido automaticamente no próximo ciclo."}</div>}
       <h3>Objetivo autorizado</h3><p className="pre-wrap">{task.objective}</p>
       {!!task.instructionsMarkdown?.trim() && <><h3>Instruções (.md{task.instructionsFileName ? `: ${task.instructionsFileName}` : ""})</h3><pre>{task.instructionsMarkdown}</pre></>}
@@ -801,7 +951,55 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
           <div className="permission-actions"><button className="button primary" disabled={!!replying} onClick={() => void reply(request, "once")}>{replying === request.id ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}{replying === request.id ? "Enviando…" : "Aprovar uma vez"}</button><button className="button danger" disabled={!!replying} onClick={() => void reply(request, "reject")}><X size={14} />Rejeitar</button></div></li>)}</ul></>
         : <PanelState icon={<ShieldCheck size={26} />} title="Nenhuma autorização pendente." text={task.mode === "demo" ? "No modo demo nenhuma permissão é solicitada: a tarefa é simulada." : "Quando o agente pedir permissão para executar uma ação, o pedido aparece aqui e no próprio OpenCode."} />}
     </> : <SessionState error={sessionError} retry={refresh} />)}</div>
+    {canResumeByPhase && <section className={`notice ${resumePlanForTask?.checkpointStale || resumePlanForTask?.workspaceChanged || resumePlanForTask?.workspaceError ? "error" : ""}`} aria-label="Retomada por fase" aria-busy={resumePlanLoading || resumeBusy || undefined} style={{ alignItems: "flex-start", flexWrap: "wrap" }}>
+      <div style={{ flex: "1 1 280px", minWidth: 0 }}>
+        <strong>Retomada por fase</strong>
+        {resumePlanForTask ? <>
+          <div>{lastResumeReason || "Confira a prévia antes de retomar esta tarefa pausada."}</div>
+          <div>Fase salva: {resumePlanForTask.savedPhase ? resumePhaseLabels[resumePlanForTask.savedPhase] : "nenhuma"} · Tentativa {resumePlanForTask.attempt} · Geração {resumePlanForTask.generation}{resumePlanLoading ? " · Atualizando prévia…" : ""}</div>
+          {resumePlanForTask.checkpointStale && <div><strong>Atenção:</strong> o checkpoint está desatualizado. Confira a recomendação da prévia antes de continuar.</div>}
+          {resumePlanForTask.workspaceChanged && <div><strong>Atenção:</strong> o projeto mudou desde as provas registradas: as provas de revisão estão obsoletas e a recomendação é revalidar/reconciliar antes de concluir.</div>}
+          {resumePlanForTask.workspaceError && <div>Não foi possível conferir o projeto agora: {resumePlanForTask.workspaceError}</div>}
+        </> : <div>{resumePlanLoading ? "Carregando a prévia de retomada…" : resumePlanError ? `Não foi possível carregar a prévia de retomada: ${resumePlanError}` : "A prévia de retomada ainda não foi carregada."}</div>}
+        {hasResumeSession && <div>Retome a mesma sessão com os limites salvos, ou aplique o perfil de mais 8h e 100 ciclos. O consumo é preservado.</div>}
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "flex-end" }}>
+        {resumePlanForTask ? <>
+          {(resumePlanForTask.recommendation === "continue" || resumePlanForTask.recommendation === "repair") && renderPlanAction("continue", "Continuar de onde parou", true)}
+          {resumePlanForTask.recommendation === "verify_only" && renderPlanAction("verify_only", "Repetir somente a verificação", true)}
+          {resumePlanForTask.recommendation === "validate_only" && renderPlanAction("validate_only", "Repetir somente a validação", true)}
+          {resumePlanForTask.recommendation === "configure_validation" && renderPlanAction("configure_validation", "Configurar validação", true)}
+          {resumePlanForTask.recommendation === "new_session" && renderPlanAction("new_session", "Iniciar nova sessão", true)}
+          {(resumePlanForTask.recommendation === "reconcile" || resumePlanForTask.recommendation === "none") && <button type="button" className="button secondary" disabled title={continueAction?.reason || lastResumeReason || "Continuar não está disponível nesta prévia."}>Continuar de onde parou</button>}
+        </> : <button type="button" className="button primary" disabled title={resumePlanLoading ? "Carregando a prévia de retomada…" : resumePlanError || "Prévia de retomada ainda não carregada."}><Play size={14} />Continuar de onde parou</button>}
+        {resumePlanForTask?.recommendation !== "verify_only" && renderPlanAction("verify_only", "Repetir somente a verificação")}
+        {resumePlanForTask?.recommendation !== "validate_only" && renderPlanAction("validate_only", "Repetir somente a validação")}
+        {resumePlanForTask?.recommendation !== "configure_validation" && renderPlanAction("configure_validation", "Configurar validação")}
+        {resumePlanForTask?.recommendation !== "new_session" && renderPlanAction("new_session", "Iniciar nova sessão")}
+        {hasResumeSession && <button type="button" className="button secondary" disabled={resumeDisabled || Boolean(resumePlanForTask && !continueAction?.available)} title={resumePlanForTask && !continueAction?.available ? continueAction?.reason || lastResumeReason || "Retomar sessão indisponível nesta prévia." : "Retoma a mesma sessão pelo fluxo anterior, com os limites salvos."} onClick={() => void run(`/api/tasks/${task.id}/resume`)}><Play size={14} />Retomar sessão</button>}
+        <button type="button" className="button secondary" disabled={resumeDisabled || !hasResumeSession} title={!hasResumeSession ? "Sem sessão enviada para retomar por 8h." : "Aplica o perfil de mais 8h e 100 ciclos, preservando o consumo."} onClick={() => void run(`/api/tasks/${task.id}/resume-long`)}>Retomar por 8h</button>
+        <button type="button" className="button secondary" disabled={resumeDisabled} onClick={() => void refreshResumePlan()}><RefreshCw size={14} />Atualizar prévia</button>
+      </div>
+    </section>}
     {error && <div className="notice error" role="alert">{error}<button aria-label="Fechar aviso" onClick={() => setError("")}><X size={16} /></button></div>}
-    <div className="modal-footer detail-actions"><a className="button secondary" href={`/api/tasks/${task.id}/report`} download><ArrowDownToLine size={15} />Relatório</a><div>{["paused", "failed"].includes(task.status) && <button className="button primary" disabled={busy || savingLimits || !!task.stopRequested || (task.maxAttempts > 0 && task.attempt >= task.maxAttempts)} onClick={() => void run(`/api/tasks/${task.id}/retry`)}><Play size={14} />Nova tentativa</button>}{(isActive(task) || ["pending", "paused"].includes(task.status)) && <button className="button danger" disabled={busy || savingLimits || !!task.stopRequested} onClick={() => void run(`/api/tasks/${task.id}/cancel`)}><Square size={13} />{task.stopRequested ? "Interrompendo…" : "Cancelar"}</button>}</div></div>
+    <div className="modal-footer detail-actions"><a className="button secondary" href={`/api/tasks/${task.id}/report`} download><ArrowDownToLine size={15} />Relatório</a><div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "flex-end" }}>{["paused", "failed"].includes(task.status) && <button type="button" className={`button ${canResumeByPhase ? "secondary" : "primary"}`} disabled={busy || savingLimits || resumeBusy || resumePlanLoading || !!task.stopRequested || (task.maxAttempts > 0 && task.attempt >= task.maxAttempts)} title={task.maxAttempts > 0 && task.attempt >= task.maxAttempts ? "Limite de tentativas atingido." : undefined} onClick={() => void run(`/api/tasks/${task.id}/retry`)}><Play size={14} />Nova tentativa</button>}{(isActive(task) || ["pending", "paused"].includes(task.status)) && <button type="button" className="button danger" disabled={busy || savingLimits || resumeBusy || !!task.stopRequested} onClick={() => void run(`/api/tasks/${task.id}/cancel`)}><Square size={13} />{task.stopRequested ? "Interrompendo…" : "Cancelar"}</button>}</div></div>
+    {validationDialogOpen && <Dialog onClose={() => { if (!resumeBusy) setValidationDialogOpen(false); }} busy={resumeBusy} label={validationLabel}>
+      <div className="modal-heading"><div><span className="eyebrow">RETOMADA POR FASE</span><h2 id={validationLabel}>Configurar validação</h2><p>Defina o comando determinístico usado para provar a conclusão desta tarefa pausada.</p></div><button type="button" className="icon-button" aria-label="Fechar" disabled={resumeBusy} onClick={() => setValidationDialogOpen(false)}><X size={20} /></button></div>
+      <form onSubmit={saveValidation}>
+        <label>Comando de validação<input data-autofocus value={validationCommand} onChange={event => { setValidationCommand(event.target.value); setResumeDialogError(""); }} placeholder="Ex.: npm test" maxLength={2000} disabled={resumeBusy} /></label>
+        <p className="form-hint">Alterar o comando invalida as provas de validação antigas: elas não serão reaproveitadas para concluir a tarefa. Esta mudança exige autorização explícita do operador — ao salvar, você autoriza o novo comando e a prévia de retomada será recalculada.</p>
+        {resumeDialogError && <div className="notice error" role="alert">{resumeDialogError}</div>}
+        <div className="modal-footer"><button type="button" className="button secondary" disabled={resumeBusy} onClick={() => setValidationDialogOpen(false)}>Voltar</button><button className="button primary" disabled={resumeBusy || !validationCommand.trim()}>{resumeBusy ? <LoaderCircle size={16} className="spin" /> : <Check size={16} />}{resumeBusy ? "Salvando…" : "Salvar validação"}</button></div>
+      </form>
+    </Dialog>}
+    {newSessionDialogOpen && <Dialog onClose={() => { if (!resumeBusy) setNewSessionDialogOpen(false); }} busy={resumeBusy} label={newSessionLabel}>
+      <div className="modal-heading"><div><span className="eyebrow">RETOMADA POR FASE</span><h2 id={newSessionLabel}>Iniciar nova sessão?</h2><p>Confirme o impacto antes de abandonar a continuação da sessão atual.</p></div><button type="button" className="icon-button" aria-label="Fechar" disabled={resumeBusy} onClick={() => setNewSessionDialogOpen(false)}><X size={20} /></button></div>
+      <form onSubmit={event => { event.preventDefault(); void runResumePhase("new_session", true); }}>
+        <p className="form-hint">A sessão atual será arquivada e uma nova tentativa começará do zero, com o objetivo original da tarefa.</p>
+        <p className="form-hint">O consumo anterior permanece no histórico. A tarefa atual não continua de onde parou: o trabalho da sessão arquivada não será retomado automaticamente.</p>
+        {resumeDialogError && <div className="notice error" role="alert">{resumeDialogError}</div>}
+        <div className="modal-footer"><button type="button" data-autofocus className="button secondary" disabled={resumeBusy} onClick={() => setNewSessionDialogOpen(false)}>Voltar</button><button className="button danger" disabled={resumeBusy || !resumePlanForTask}>{resumeBusy ? <LoaderCircle size={16} className="spin" /> : <Play size={16} />}{resumeBusy ? "Iniciando…" : "Iniciar nova sessão"}</button></div>
+      </form>
+    </Dialog>}
   </Dialog>;
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -682,12 +683,13 @@ for (const mode of ['demo', 'opencode'] as const) test(`${mode}: sem verificaç�
   assert.equal(s.adapter.created.length, 1);
 });
 
-test('restart verifying recupera checkpoint sem reutilizar sessão do verificador', async t => {
+test('restart verifying preserva verificador e provas e repete somente a revisão', async t => {
   const s = await setup(t);
   const db = join(s.root, 'data', 'restart.sqlite');
   const before = new Store(db);
   const { id } = addTask(before, { verifierModel: 'p/revisor' });
   before.update(id, { status: 'verifying', attempt: 1, dispatch: 'sent', sessionId: 'ses_x', promptId: 'msg_x', startedAt: Date.now(),
+    result: 'Resultado público\nAUTOPILOT_DONE',
     verifier: { sessionId: 'ses_antiga', promptId: 'msg_antiga', dispatch: 'sent', startedAt: Date.now(), rounds: 1 } });
   before.close();
   const store = new Store(db);
@@ -697,17 +699,28 @@ test('restart verifying recupera checkpoint sem reutilizar sessão do verificado
   store.paused = true;
   scheduler.start();
   try {
-    assert.equal(store.get(id).status, 'paused');
-    assert.equal(store.get(id).recoverable, true);
-    assert.equal(store.get(id).verifier, undefined);
+    const recovered = store.get(id);
+    assert.equal(recovered.status, 'paused');
+    assert.equal(recovered.recoverable, true, 'autonomia total retoma a revisão sozinha');
+    assert.equal(recovered.verifier?.sessionId, 'ses_antiga', 'referência do revisor preservada');
+    assert.equal(recovered.verifier?.rounds, 1);
+    assert.equal(recovered.result, 'Resultado público\nAUTOPILOT_DONE', 'resultado preservado');
+    assert.equal(recovered.resume?.resumePhase, 'verification', 'checkpoint por fase persistido');
+    assert.equal(recovered.resume?.pauseCode, 'service_restart');
+    assert.deepEqual(s.adapter.interrupted, ['ses_antiga']);
     await new Promise(resolve => setImmediate(resolve));
     scheduler.resumeQueue();
     await scheduler.resumeTask(id);
-    s.adapter.snapshot = finished('nova');
-    await scheduler.tick();
-    await waitFor('nova verificação', () => store.get(id).status === 'completed');
-    assert.notEqual(store.get(id).verifier?.sessionId, 'ses_antiga');
-    assert.equal(store.get(id).verifier?.verdict, 'approved');
+    await waitFor('revisão repetida', () => store.get(id).status === 'completed');
+    const done = store.get(id);
+    assert.notEqual(done.verifier?.sessionId, 'ses_antiga', 'nova sessão de revisão');
+    assert.equal(done.verifier?.rounds, 2, 'orçamento de rodadas preservado e incrementado');
+    assert.equal(done.verifier?.verdict, 'approved');
+    assert.equal(done.result, 'Resultado público\nAUTOPILOT_DONE');
+    assert.deepEqual(s.adapter.continued, [], 'executor não recebeu nenhum ciclo');
+    assert.equal(s.adapter.created.length, 1, 'somente a sessão de revisão foi criada');
+    assert.equal(s.adapter.created[0].supervisionRole, 'verifier');
+    assert.ok(s.adapter.readOnly.has(s.adapter.created[0].sessionId!));
   } finally {
     await scheduler.shutdown();
     store.close();
@@ -732,4 +745,387 @@ test('restart validating autonomia total: recuperavel, fila livre', async t => {
   assert.equal(store2.paused, false);
   await scheduler2.shutdown();
   store2.close();
+});
+
+// ===== Retomada por fase (R01–R28) =====
+const uuid = () => randomUUID();
+const validacoes = (store: Store, id: string) => store.reportEntries(id).filter(item => item.kind === 'validation').length;
+const plan = (s: Setup, id: string) => s.scheduler.resumePlan(id);
+async function phase(s: Setup, id: string, action: 'continue' | 'verify_only' | 'validate_only' | 'new_session',
+  requestId = uuid()) {
+  const p = await s.scheduler.resumePlan(id);
+  return s.scheduler.resumePhase(id, { action, requestId, expectedAttempt: p.attempt, expectedGeneration: p.generation });
+}
+/** Roda a entrega até a pausa com três pareceres inválidos (prova de validação válida quando há comando). */
+async function pausaInvalida(t: TestContext, patch: Partial<NewTask> = {}) {
+  const s = await verifying(t, patch);
+  s.adapter.verifierReply = () => ({ latestResult: 'inválido' });
+  await s.scheduler.tick();
+  await waitFor('pausa da revisão', () => s.task().status === 'paused');
+  return s;
+}
+
+test('R01/R8: pausa do revisor mantém executor e reutiliza validação válida', async t => {
+  const s = await pausaInvalida(t, { validationCommand: 'node -e "console.log(12345)"', maxInvalidReviews: 3 });
+  const antes = s.task();
+  assert.equal(antes.verifier?.verdict, 'invalid');
+  assert.match(antes.result, /AUTOPILOT_DONE\s*$/);
+  assert.match(antes.validationOutput, /12345/);
+  const criadas = s.adapter.created.length;
+  const continuacoes = s.adapter.continued.length;
+  const n = validacoes(s.store, antes.id);
+  assert.equal(n, 1);
+  const p = await plan(s, antes.id);
+  assert.equal(p.recommendation, 'verify_only');
+  assert.equal(p.savedPhase, 'verification');
+  assert.equal(p.validationValid, true);
+  s.adapter.verifierReply = () => ({ latestResult: approval, tokens: 7, costUsd: 0.2 });
+  await s.scheduler.resumeTask(antes.id);
+  assert.equal(s.adapter.continued.length, continuacoes, 'Retomar revisão não pode reativar o executor');
+  await waitFor('aprovação sem refazer a entrega', () => s.task().status === 'completed');
+  const depois = s.task();
+  assert.equal(depois.sessionId, antes.sessionId);
+  assert.equal(depois.attempt, antes.attempt);
+  assert.equal(depois.cycles ?? 0, antes.cycles ?? 0);
+  assert.equal(depois.result, antes.result);
+  assert.equal(depois.validationOutput, antes.validationOutput);
+  assert.equal(validacoes(s.store, antes.id), n, 'nenhuma validação repetida');
+  assert.equal(s.adapter.continued.length, continuacoes);
+  const novas = s.adapter.created.slice(criadas);
+  assert.equal(novas.length, 1);
+  assert.equal(novas[0].supervisionRole, 'verifier');
+  assert.ok(s.adapter.readOnly.has(novas[0].sessionId!));
+  assert.notEqual(novas[0].sessionId, antes.sessionId);
+  assert.equal(depois.verifier?.verdict, 'approved');
+});
+
+test('R02/R03: configuração de validação após a pausa roda um teste autorizado sem o executor', async t => {
+  const s = await pausaInvalida(t);
+  const antes = s.task();
+  const criadas = s.adapter.created.length;
+  const p0 = await plan(s, antes.id);
+  assert.ok(p0.actions.find(a => a.action === 'configure_validation')?.available);
+  s.scheduler.configureValidation(antes.id, 'node -e "console.log(7)"');
+  assert.equal(s.task().validationCommand, 'node -e "console.log(7)"');
+  assert.equal(s.task().status, 'paused');
+  const p1 = await plan(s, antes.id);
+  assert.equal(p1.recommendation, 'validate_only', 'com comando novo, a prova precisa ser gerada');
+  assert.equal(p1.actions.find(a => a.action === 'verify_only')?.available, false);
+  await phase(s, antes.id, 'validate_only');
+  await waitFor('validação manual', () => s.task().status === 'paused' && s.task().resume?.pauseCode === 'validation_ok');
+  assert.equal(validacoes(s.store, antes.id), 1, 'um único teste autorizado');
+  assert.equal(s.adapter.continued.length, 0, 'nenhum prompt ao executor');
+  assert.equal(s.adapter.created.length, criadas, 'nenhuma sessão nova para validar');
+  assert.match(s.task().validationOutput, /7/);
+  const p2 = await plan(s, antes.id);
+  assert.equal(p2.recommendation, 'verify_only');
+  s.adapter.verifierReply = () => ({ latestResult: approval, tokens: 5, costUsd: 0.1 });
+  await phase(s, antes.id, 'verify_only');
+  await waitFor('revisão com a prova nova', () => s.task().status === 'completed');
+  assert.equal(s.task().verifier?.verdict, 'approved');
+  assert.equal(s.adapter.created.length, criadas + 1);
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('R12: somente validação com comando falhando preserva a saída e não dispara reparo', async t => {
+  const s = await pausaInvalida(t);
+  const antes = s.task();
+  const criadas = s.adapter.created.length;
+  s.scheduler.configureValidation(antes.id, 'node -e "process.exit(1)"');
+  await phase(s, antes.id, 'validate_only');
+  await waitFor('validação manual falha', () => s.task().resume?.pauseCode === 'validation_failed');
+  const atual = s.task();
+  assert.equal(atual.status, 'paused', 'não vira failed nem running');
+  assert.equal(atual.resume?.resumePhase, 'repair');
+  assert.ok(atual.validationOutput.length > 0, 'saída preservada');
+  assert.equal(validacoes(s.store, antes.id), 1);
+  assert.equal(s.adapter.continued.length, 0, 'nenhum reparo automático');
+  assert.equal(s.adapter.created.length, criadas, 'nenhum verificador ou executor novo');
+  const p = await plan(s, antes.id);
+  assert.equal(p.actions.find(a => a.action === 'verify_only')?.available, false, 'falha registrada impede revisar por cima');
+});
+
+test('R13: somente revisão com veto registra reprovação sem editar automaticamente', async t => {
+  const s = await pausaInvalida(t);
+  const antes = s.task();
+  const continuacoes = s.adapter.continued.length;
+  s.adapter.verifierReply = () => ({ latestResult: rejection, tokens: 6 });
+  await phase(s, antes.id, 'verify_only');
+  await waitFor('veto registrado', () => s.task().verifier?.verdict === 'rejected');
+  const atual = s.task();
+  assert.equal(atual.status, 'paused');
+  assert.equal(atual.resume?.pauseCode, 'verifier_rejected_manual');
+  assert.match(atual.verifier?.reason ?? '', /Falta cobertura/);
+  assert.equal(s.adapter.continued.length, continuacoes, 'o clique em "somente" não autoriza edição');
+  const p = await plan(s, antes.id);
+  assert.equal(p.recommendation, 'repair');
+  assert.ok(p.actions.find(a => a.action === 'continue')?.available);
+  await phase(s, antes.id, 'continue');
+  await waitFor('reparo autorizado explicitamente', () => s.adapter.continued.length === continuacoes + 1);
+  assert.match(s.adapter.continued[continuacoes].text, /Falta cobertura/);
+  assert.equal(s.adapter.continued[continuacoes].task.sessionId, antes.sessionId);
+});
+
+test('R04: execução interrompida continua na mesma sessão sem reenviar o objetivo', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store);
+  const executor = await launch(s);
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result: 'parcial' });
+  s.store.update(task.id, {
+    status: 'paused', recoverable: false, result: 'parcial', reason: 'Pausada pelo usuário.',
+    resume: { version: 1, generation: s.store.get(task.id).generation ?? 0, attempt: 1, instructionId: null,
+      resumePhase: 'execution', pauseCode: 'user_pause', savedAt: Date.now(),
+      executor: { sessionId: executor.sessionId!, promptId: executor.promptId!, dispatch: 'sent', terminalConfirmed: false } },
+  });
+  const antes = s.store.get(task.id);
+  const p = await plan(s, antes.id);
+  assert.equal(p.terminalConfirmed, false);
+  assert.equal(p.executorSessionAvailable, true);
+  await s.scheduler.resumeTask(antes.id);
+  await waitFor('continuação', () => s.adapter.continued.length === 1);
+  assert.equal(s.adapter.continued[0].task.sessionId, antes.sessionId, 'mesma sessão');
+  assert.equal(s.store.get(antes.id).attempt, antes.attempt, 'sem nova tentativa');
+  assert.equal(s.adapter.created.length, 1, 'nenhuma sessão nova');
+});
+
+test('R05: sessão ausente e envio não confirmado viram diagnóstico, não efeito', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store);
+  await launch(s);
+  s.store.update(task.id, { status: 'paused', recoverable: false, result: 'parcial', dispatch: 'prepared' });
+  const id = task.id;
+  const p = await plan(s, id);
+  assert.equal(p.recommendation, 'reconcile', 'entrega anterior sem confirmação');
+  await assert.rejects(phase(s, id, 'continue'), { status: 409 });
+  await assert.rejects(s.scheduler.resumeTask(id), { status: 409 });
+  assert.equal(s.adapter.created.length, 1);
+  assert.equal(s.adapter.continued.length, 0);
+  s.store.update(id, { dispatch: 'sent', sessionId: 'ses_x', promptId: 'msg_x' });
+  s.adapter.snapshot = snap({ active: false, received: false });
+  await assert.rejects(s.scheduler.resumeTask(id), { status: 409, message: /não foi encontrada/ });
+  assert.equal(s.adapter.created.length, 1, 'nenhuma sessão nova silenciosa');
+  const p2 = await plan(s, id);
+  assert.ok(p2.actions.find(a => a.action === 'new_session')?.available, 'opção explícita continua disponível');
+});
+
+test('R06: nova sessão é escolha explícita, incrementa a tentativa uma vez e arquiva a anterior', async t => {
+  const s = await setup(t);
+  const task = addTask(s.store);
+  const executor = await launch(s);
+  s.store.update(task.id, { status: 'paused', recoverable: false, result: 'parcial',
+    resume: { version: 1, generation: 1, attempt: 1, instructionId: null, resumePhase: 'execution', pauseCode: 'user_pause',
+      savedAt: Date.now(), executor: { sessionId: executor.sessionId!, promptId: executor.promptId!, dispatch: 'sent', terminalConfirmed: false } } });
+  const id = task.id;
+  const antes = s.store.get(id);
+  await phase(s, id, 'new_session');
+  assert.equal(s.store.get(id).status, 'pending');
+  assert.equal(s.adapter.created.length, 1);
+  await s.scheduler.tick();
+  const depois = s.store.get(id);
+  assert.equal(depois.status, 'running');
+  assert.equal(depois.attempt, antes.attempt + 1, 'tentativa incrementada uma vez');
+  assert.notEqual(depois.sessionId, antes.sessionId);
+  const arquivadas = (s.store.db.prepare('SELECT attempt FROM attempts WHERE task_id = ?').all(id) as { attempt: number }[])
+    .map(row => row.attempt);
+  assert.ok(arquivadas.includes(antes.attempt), 'tentativa anterior recuperável');
+  // Prévia vencida não altera nada.
+  const p = await plan(s, id);
+  await assert.rejects(s.scheduler.resumePhase(id, { action: 'new_session', requestId: uuid(),
+    expectedAttempt: p.attempt, expectedGeneration: p.generation + 5 }), { status: 409, message: /desatualizada/ });
+});
+
+test('R09/R10: mesmo requestId devolve a operação iniciada; corpo diverso e corrida são recusados', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  const criadas = s.adapter.created.length;
+  s.adapter.verifierReply = () => ({ latestResult: approval, tokens: 5, costUsd: 0.1 });
+  const pedido = uuid();
+  const [a, b] = await Promise.allSettled([phase(s, id, 'verify_only', pedido), phase(s, id, 'verify_only', pedido)]);
+  assert.equal(a.status, 'fulfilled');
+  assert.equal(b.status, 'fulfilled');
+  await waitFor('uma única revisão', () => s.task().status === 'completed');
+  assert.equal(s.adapter.created.length, criadas + 1, 'duas chamadas do mesmo pedido criam um revisor');
+  const repetido = { action: 'verify_only' as const, requestId: pedido, expectedAttempt: 1, expectedGeneration: 999 };
+  await assert.rejects(s.scheduler.resumePhase(id, repetido), { status: 409 });
+});
+
+test('R10: prévia vencida é recusada sem alterar o estado', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  const p = await plan(s, id);
+  s.store.update(id, { reason: 'estado mudou' });
+  await assert.rejects(s.scheduler.resumePhase(id, { action: 'verify_only', requestId: uuid(),
+    expectedAttempt: p.attempt, expectedGeneration: p.generation }), { status: 409, message: /desatualizada/ });
+  assert.equal(s.task().status, 'paused');
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('R14: mudança de código durante a revisão descarta o voto e bloqueia revisão com prova velha', async t => {
+  const s = await verifying(t);
+  s.adapter.verifierReply = () => ({ latestResult: approval });
+  s.adapter.onPoll = async task => {
+    if (task.supervisionRole === 'verifier') await writeFile(join(task.workspace, 'mudou.txt'), 'mudança');
+  };
+  await s.scheduler.tick();
+  await waitFor('erro', () => s.task().status === 'paused');
+  const id = s.task().id;
+  assert.equal(s.task().resume?.pauseCode, 'workspace_changed');
+  const p = await plan(s, id);
+  assert.equal(p.workspaceChanged, true);
+  assert.equal(p.recommendation, 'reconcile', 'prova de revisão obsoleta');
+  assert.equal(p.actions.find(a => a.action === 'verify_only')?.available, false);
+  await assert.rejects(phase(s, id, 'verify_only'), { status: 409, message: /mudan/ });
+  assert.equal(s.adapter.continued.length, 0, 'não repete implementação por incerteza');
+});
+
+test('R16: workspace ilegível é diagnóstico distinto e não cria sessão', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  await rm(join(s.root, 'proj'), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  const p = await plan(s, id);
+  assert.equal(p.workspaceChecked, true);
+  assert.ok(p.workspaceError, 'erro de leitura explícito');
+  assert.equal(p.workspaceChanged, null, 'leitura falhando não confirma mudança');
+  await assert.rejects(phase(s, id, 'verify_only'), { status: 409 });
+  assert.equal(s.adapter.created.length, 4, 'nenhuma sessão nova criada pela tentativa');
+});
+
+test('R19: revisão independente não consome ciclos do executor', async t => {
+  const s = await pausaInvalida(t, { maxCycles: 1 });
+  const id = s.task().id;
+  const antes = s.task();
+  s.store.update(id, { cycles: 1, maxCycles: 1 });
+  await assert.rejects(s.scheduler.resumeTask(id), { status: 409, message: /ciclo/i }, 'retomada de execução exige ciclo');
+  s.adapter.verifierReply = () => ({ latestResult: approval, tokens: 5, costUsd: 0.1 });
+  await phase(s, id, 'verify_only');
+  await waitFor('revisão sem ciclo', () => s.task().status === 'completed');
+  assert.equal(s.task().attempt, antes.attempt);
+  assert.equal(s.task().cycles, 1, 'ciclos de escrita inalterados');
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('R20: fila pausada recusa a ação sem nenhuma chamada', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  const criadas = s.adapter.created.length;
+  s.store.paused = true;
+  await assert.rejects(phase(s, id, 'verify_only'), { status: 409, message: /fila está pausada/ });
+  assert.equal(s.adapter.created.length, criadas);
+  assert.equal(s.adapter.continued.length, 0);
+  assert.equal(s.task().status, 'paused');
+});
+
+test('R22: trocar o verificador após a pausa usa o modelo novo e a prova atual', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  await s.scheduler.updateSelection(id, { verifierModel: 'p/outro' });
+  assert.equal(s.task().verifierModel, 'p/outro');
+  s.adapter.verifierReply = () => ({ latestResult: approval, tokens: 5, costUsd: 0.1 });
+  await phase(s, id, 'verify_only');
+  await waitFor('revisão com o modelo novo', () => s.task().status === 'completed');
+  const revisor = s.adapter.created.at(-1)!;
+  assert.equal(revisor.model, 'p/outro');
+  assert.equal(revisor.supervisionRole, 'verifier');
+  assert.equal(s.task().sessionId, s.executor.sessionId, 'executor intacto');
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('R23: banco antigo sem os campos novos reabre com migração segura', async t => {
+  const s = await setup(t);
+  const db = join(s.root, 'data', 'legado.sqlite');
+  const before = new Store(db);
+  const { id } = addTask(before, { verifierModel: 'p/revisor' });
+  before.update(id, { status: 'verifying', attempt: 1, dispatch: 'sent', sessionId: 'ses_x', promptId: 'msg_x',
+    result: 'Resultado público\nAUTOPILOT_DONE',
+    verifier: { sessionId: 'ses_antiga', promptId: 'msg_antiga', dispatch: 'sent', startedAt: Date.now(), rounds: 2 } });
+  // Simula um registro anterior à migração: sem checkpoint, sem geração.
+  const raw = JSON.parse((before.db.prepare('SELECT data FROM tasks WHERE id = ?').get(id) as { data: string }).data);
+  delete raw.resume; delete raw.generation;
+  before.db.prepare('UPDATE tasks SET data = ? WHERE id = ?').run(JSON.stringify(raw), id);
+  before.close();
+  const store = new Store(db);
+  const scheduler = new Scheduler(store, s.adapter, 'opencode', s.root);
+  try {
+    const legado = store.get(id);
+    assert.equal(legado.resume, null, 'nenhuma prova inventada');
+    assert.equal(legado.verifier?.sessionId, 'ses_antiga', 'referência do revisor preservada');
+    assert.equal(legado.result, 'Resultado público\nAUTOPILOT_DONE', 'resultado preservado');
+    store.paused = true;
+    scheduler.start();
+    await scheduler.shutdown();
+    const recuperado = store.get(id);
+    assert.equal(recuperado.status, 'paused');
+    assert.equal(recuperado.resume?.resumePhase, 'verification', 'checkpoint reconstruído no boot');
+    assert.equal(recuperado.resume?.review?.rounds, 2, 'orçamento de revisão preservado');
+    assert.equal(recuperado.verifier?.sessionId, 'ses_antiga', 'boot não descarta o revisor');
+  } finally {
+    await scheduler.shutdown();
+    store.close();
+  }
+});
+
+test('R28: pausa manual seguida de reinício não reativa nenhum trabalho', async t => {
+  const s = await setup(t);
+  const db = join(s.root, 'data', 'manual.sqlite');
+  const before = new Store(db);
+  const { id } = addTask(before);
+  before.update(id, { status: 'running', attempt: 1, dispatch: 'sent', sessionId: 'ses_x', promptId: 'msg_x' });
+  before.close();
+  const store = new Store(db);
+  const scheduler = new Scheduler(store, s.adapter, 'opencode', s.root);
+  try {
+    scheduler.start();
+    s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result: 'parcial' });
+    scheduler.stopTask(id, "paused");
+    await waitFor('pausa confirmada', () => store.get(id).status === 'paused');
+    const pausada = store.get(id);
+    assert.equal(pausada.recoverable, false, 'pausa manual não vira recuperação automática');
+    assert.equal(pausada.sessionId, 'ses_x', 'sessão preservada para decisão do operador');
+  } finally {
+    await scheduler.shutdown();
+    store.close();
+  }
+  // Reinício depois da pausa manual.
+  const store2 = new Store(db);
+  const scheduler2 = new Scheduler(store2, s.adapter, 'opencode', s.root);
+  try {
+    scheduler2.start();
+    await scheduler2.tick();
+    const depois = store2.get(id);
+    assert.equal(depois.status, 'paused');
+    assert.equal(depois.recoverable, false);
+    assert.equal(depois.sessionId, 'ses_x', 'sessão preservada para decisão do operador');
+    assert.equal(s.adapter.created.length, 0, 'nenhuma sessão nova');
+    assert.equal(s.adapter.continued.length, 0, 'nenhuma continuação reativada');
+  } finally {
+    await scheduler2.shutdown();
+    store2.close();
+  }
+});
+
+test('R08: reinício com validação em curso executa no máximo um comando autorizado', async t => {
+  const s = await setup(t);
+  const db = join(s.root, 'data', 'validacao.sqlite');
+  const before = new Store(db);
+  const { id } = addTask(before, { validationCommand: 'node -e "console.log(1)"' });
+  before.update(id, { status: 'validating', attempt: 1, dispatch: 'sent', sessionId: 'ses_x', promptId: 'msg_x', startedAt: Date.now() });
+  before.close();
+  const store = new Store(db);
+  const scheduler = new Scheduler(store, s.adapter, 'opencode', s.root);
+  try {
+    scheduler.start();
+    const recuperada = store.get(id);
+    assert.equal(recuperada.status, 'paused');
+    assert.equal(recuperada.resume?.pauseCode, 'service_restart');
+    assert.equal(validacoes(store, id), 0, 'nenhum segundo processo no boot');
+    await scheduler.tick();
+    await waitFor('validação recuperada', () => validacoes(store, id) === 1);
+    await scheduler.tick();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(validacoes(store, id), 1, 'nunca dois comandos concorrentes');
+    assert.equal(store.get(id).recoverable, false);
+  } finally {
+    await scheduler.shutdown();
+    store.close();
+  }
 });

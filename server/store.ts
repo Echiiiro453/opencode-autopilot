@@ -13,6 +13,28 @@ export type ReportEntry = { at: number; attempt: number } & (
   { kind: "verification"; verdict: string; revision?: string; pending?: number; reason: string }
 );
 
+export interface DiagnosticEvent {
+  operation: "phase" | "session_detail" | "build_evidence" | "build_prompt" | "create_session" |
+    "send_prompt" | "poll_session" | "parse_reply" | "validate_citation" | "compare_workspace" |
+    "interrupt" | "restore" | "validation" | "resume" | "pause" | "failure";
+  result: "started" | "ok" | "error" | "uncertain" | "paused" | "recovered";
+  phase?: "execution" | "validation" | "verification" | "resume";
+  cause?: "timeout" | "connection_refused" | "connection_closed" | "unavailable" | "rate_limited" |
+    "unauthorized" | "forbidden" | "session_missing" | "session_failed" | "not_confirmed" |
+    "cancelled" | "deadline" | "invalid_contract" | "invalid_reference" | "incomplete_evidence" |
+    "local_prepare" | "workspace_changed" | "workspace_read_error" | "unknown";
+  attempt?: number;
+  cycle?: number;
+  round?: number;
+  batch?: number;
+  durationMs?: number;
+  httpStatus?: number;
+  networkCode?: string;
+  dispatch?: "prepared" | "sending" | "confirmed" | "uncertain" | "not_sent";
+  retryAfterMs?: number;
+  detailCount?: number;
+}
+
 export type NewTask = Pick<Task, "title" | "objective" | "instructionsMarkdown" | "instructionsFileName" | "sessionContext" | "sessionExportFileName" | "sessionExportTitle" | "dependsOnTaskId" | "workspace" | "priority" | "maxAttempts" | "maxCycles" | "maxRuntimeMinutes" | "idleTimeoutMinutes" | "maxTokens" | "maxCostUsd" | "validationCommand" | "model" | "agent" | "subagents" | "subagentModels" | "maxParallelSubagents" | "verifierModel" | "autonomy" | "evidenceExclusions" | "maxEvidenceCollections" | "maxInvalidReviews" | "maxTransportErrors">;
 
 const finite = z.number().refine(Number.isFinite, "número inválido");
@@ -82,6 +104,18 @@ const taskRecordSchema = z.object({
     reason: z.string().optional(), endedAt: z.number().optional(),
     tokens: z.number().nullable().optional(), costUsd: z.number().nullable().optional(),
   }).optional(),
+  verifierPageQueue: z.array(z.string().regex(/^[0-9a-f]{64}$/)).max(120)
+    .refine(ids => new Set(ids).size === ids.length).default([]),
+  verifierIndexOffset: z.number().int().min(0).max(10_000_000).default(0),
+  verifierDeliveredPageIds: z.array(z.string().regex(/^[0-9a-f]{64}$/)).max(100_000).default([]),
+  verifierDeliveredPages: z.array(z.object({ id: z.string().regex(/^[0-9a-f]{64}$/), revision: z.string().max(128),
+    path: z.string().max(256), start: finite, end: finite, startLine: finite, endLine: finite,
+    text: z.string().max(120_000) })).max(120).default([]),
+  verifierRequiredPageIds: z.array(z.string().regex(/^[0-9a-f]{64}$/)).max(100_000).default([]),
+  verifierIndexComplete: z.boolean().default(false),
+  verifierEvidenceBlocked: z.boolean().default(false),
+  verifierContextRevision: z.string().max(128).optional(),
+  verifierDispatchContextHash: z.string().regex(/^[0-9a-f]{32}$/).optional(),
   verifierUsage: z.object({ tokens: z.number(), costUsd: z.number() }).optional(),
   createdAt: finite,
   updatedAt: finite,
@@ -135,6 +169,7 @@ const taskRecordSchema = z.object({
       invalidReviews: finite,
       transportErrors: finite,
       evidenceCollections: finite,
+      collectionRounds: finite.default(0),
     }).optional(),
     savedAt: finite,
   }).nullable().default(null),
@@ -191,6 +226,12 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS task_reports (task_id TEXT NOT NULL, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS task_reports_by_id ON task_reports(task_id);
+      CREATE TABLE IF NOT EXISTS diagnostic_events (
+        task_id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL,
+        PRIMARY KEY(task_id,seq)
+      );
+      CREATE INDEX IF NOT EXISTS diagnostic_events_by_task ON diagnostic_events(task_id, seq);
+      CREATE TABLE IF NOT EXISTS diagnostic_meta (task_id TEXT PRIMARY KEY, lost_count INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS validation_baselines (task_id TEXT NOT NULL, exec_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(task_id, exec_id));
     `);
   }
@@ -322,6 +363,75 @@ export class Store {
   reportEntries(id: string): ReportEntry[] {
     return this.db.prepare("SELECT data FROM task_reports WHERE task_id=? ORDER BY rowid").all(id)
       .map(row => JSON.parse(String(row.data)));
+  }
+  reportEntryCount(id: string) {
+    return Number((this.db.prepare("SELECT COUNT(*) AS count FROM task_reports WHERE task_id=?").get(id) as { count: number }).count);
+  }
+  recentReportEntries(id: string, limit = 2_000): ReportEntry[] {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 10_000) throw new RangeError("Limite de relatórios inválido.");
+    return this.db.prepare("SELECT data FROM task_reports WHERE task_id=? ORDER BY rowid DESC LIMIT ?").all(id, limit)
+      .reverse().map(row => JSON.parse(String(row.data)));
+  }
+
+  recordDiagnostic(id: string, event: DiagnosticEvent) {
+    try {
+    const allowed = <T extends string>(value: unknown, choices: readonly T[]) =>
+      typeof value === "string" && choices.includes(value as T) ? value as T : undefined;
+    const operation = allowed(event.operation, ["phase", "session_detail", "build_evidence", "build_prompt", "create_session",
+      "send_prompt", "poll_session", "parse_reply", "validate_citation", "compare_workspace", "interrupt", "restore",
+      "validation", "resume", "pause", "failure"] as const) ?? "failure";
+    const safe = {
+      schemaVersion: 1,
+      operation,
+      result: allowed(event.result, ["started", "ok", "error", "uncertain", "paused", "recovered"] as const) ?? "error",
+      phase: allowed(event.phase, ["execution", "validation", "verification", "resume"] as const),
+      cause: allowed(event.cause, ["timeout", "connection_refused", "connection_closed", "unavailable", "rate_limited",
+        "unauthorized", "forbidden", "session_missing", "session_failed", "not_confirmed", "cancelled", "deadline",
+        "invalid_contract", "invalid_reference", "incomplete_evidence", "local_prepare", "workspace_changed",
+        "workspace_read_error", "unknown"] as const),
+      attempt: Number.isSafeInteger(event.attempt) && event.attempt! >= 0 ? event.attempt : undefined,
+      cycle: Number.isSafeInteger(event.cycle) && event.cycle! >= 0 ? event.cycle : undefined,
+      round: Number.isSafeInteger(event.round) && event.round! >= 0 ? event.round : undefined,
+      batch: Number.isSafeInteger(event.batch) && event.batch! >= 0 ? event.batch : undefined,
+      durationMs: Number.isFinite(event.durationMs) && event.durationMs! >= 0 ? Math.round(event.durationMs!) : undefined,
+      httpStatus: Number.isInteger(event.httpStatus) && event.httpStatus! >= 100 && event.httpStatus! <= 599 ? event.httpStatus : undefined,
+      networkCode: event.networkCode && /^[A-Z0-9_]{2,32}$/.test(event.networkCode) ? event.networkCode : undefined,
+      dispatch: allowed(event.dispatch, ["prepared", "sending", "confirmed", "uncertain", "not_sent"] as const),
+      retryAfterMs: Number.isFinite(event.retryAfterMs) && event.retryAfterMs! >= 0 ? Math.round(event.retryAfterMs!) : undefined,
+      detailCount: Number.isSafeInteger(event.detailCount) && event.detailCount! >= 0 ? event.detailCount : undefined,
+    };
+    const seq = Number((this.db.prepare("SELECT COALESCE(MAX(seq),0)+1 AS seq FROM diagnostic_events WHERE task_id=?")
+      .get(id) as { seq: number }).seq);
+    this.db.prepare("INSERT INTO diagnostic_events(task_id,seq,at,data) VALUES (?,?,?,?)")
+      .run(id, seq, Date.now(), JSON.stringify(safe));
+    if (seq % 100 === 0) {
+      const removed = this.db.prepare("DELETE FROM diagnostic_events WHERE task_id=? AND seq<=?")
+        .run(id, seq - 10_000);
+      if (Number(removed.changes) > 0) {
+        this.db.prepare(`INSERT INTO diagnostic_meta(task_id,lost_count) VALUES (?,?)
+          ON CONFLICT(task_id) DO UPDATE SET lost_count=lost_count+excluded.lost_count`)
+          .run(id, Number(removed.changes));
+      }
+    }
+    return seq;
+    } catch { return 0; } // telemetry is best-effort and cannot alter task/control flow
+  }
+  diagnosticEvents(id: string, afterSeq = 0, limit = 10_000) {
+    if (!Number.isInteger(afterSeq) || afterSeq < 0 || !Number.isInteger(limit) || limit < 1 || limit > 10_000)
+      throw new RangeError("Cursor ou limite de telemetria inválido.");
+    return this.db.prepare("SELECT seq, at, data FROM diagnostic_events WHERE task_id=? AND seq>? ORDER BY seq ASC LIMIT ?")
+      .all(id, afterSeq, limit) as { seq: number; at: number; data: string }[];
+  }
+  latestDiagnosticEvents(id: string, limit = 10_000) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 10_000) throw new RangeError("Limite de telemetria inválido.");
+    return this.db.prepare("SELECT seq, at, data FROM diagnostic_events WHERE task_id=? ORDER BY seq DESC LIMIT ?")
+      .all(id, limit).reverse() as { seq: number; at: number; data: string }[];
+  }
+  diagnosticCoverage(id: string) {
+    const rows = this.db.prepare("SELECT COUNT(*) AS retained, MIN(seq) AS first, MAX(seq) AS last FROM diagnostic_events WHERE task_id=?")
+      .get(id) as { retained: number; first: number | null; last: number | null };
+    const lost = Number((this.db.prepare("SELECT lost_count FROM diagnostic_meta WHERE task_id=?").get(id) as { lost_count: number } | undefined)?.lost_count ?? 0);
+    return { retained: Number(rows.retained), first: rows.first, last: rows.last, lost, total: Number(rows.retained) + lost };
   }
 
   /** Índice B (inventário pós-validação) fora do projeto; retenção das 2 execuções mais recentes. */

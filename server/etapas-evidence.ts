@@ -116,10 +116,12 @@ export function changeSet(baseline: ProjectRevision | undefined, current: Projec
   return { revision: current.hash, paths, changes, read };
 }
 
-export const contextProtocol = 'Protocolo v2: ao aprovar inclua pageId (ID da página entregue) em cada referência path/quote. Para mais contexto responda apenas {"version":2,"needsPages":["id"]}. Use IDs do índice, nunca caminhos. Para avançar o índice solicite apenas nextIndex. Não aprove com trechos ou índice pendentes.';
-export const contextLimit = "Contexto sem progresso ou limite de leituras complementares atingido.";
+export const MAX_PAGE_REQUEST_IDS = 12;
+export const MAX_RECOVERABLE_PAGE_REQUEST_IDS = 120;
+export const contextProtocol = `Protocolo v2: escolha UMA resposta: parecer no contrato do verificador OU apenas {"version":2,"needsPages":["id"]} para solicitar contexto. needsPages aceita de 1 a ${MAX_PAGE_REQUEST_IDS} IDs únicos do índice, cada um com 64 hexadecimais minúsculos. Para avançar, solicite somente o valor opaco nextIndex dentro do array; nunca escreva a palavra nextIndex como ID. Páginas entregues e pendências aparecem marcadas no material. Não aprove enquanto houver trechos ou índice pendentes.`;
+export const contextLimit = "Limite de leituras complementares sem ganho atingido.";
 export const pageRequest = z.object({ version: z.literal(2).optional(),
-  needsPages: z.array(z.string().regex(/^[0-9a-f]{64}$/)).min(1).max(12) }).strict();
+  needsPages: z.array(z.string().regex(/^[0-9a-f]{64}$/)).min(1).max(MAX_PAGE_REQUEST_IDS) }).strict();
 
 export function requestProgress(request: string[], delivery: Delivery, previous = { rounds: 0, noGain: 0 }, limit = 2) {
   if (delivery.nextIndex && request.length === 1 && request[0] === delivery.nextIndex) {
@@ -130,7 +132,81 @@ export function requestProgress(request: string[], delivery: Delivery, previous 
   if (request.some(id => !available.has(id) && !delivered.has(id))) throw new Error("Página fora do índice entregue.");
   const noGain = request.every(id => delivered.has(id)) ? previous.noGain + 1 : 0;
   const rounds = previous.rounds + 1;
-  return { rounds, noGain, pause: noGain >= (limit || 2) || rounds > 6, indexOffset: 0 };
+   return { rounds, noGain, pause: noGain >= (limit || 2) || rounds > 6, indexOffset: 0 };
+}
+
+/** Recovery-only parser. The ordinary pageRequest schema remains capped at 12. */
+export function recoverPageRequest(raw: string, delivery: Delivery) {
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(raw.trim());
+  const body = fenced?.[1] ?? raw.trim();
+  if (Buffer.byteLength(body, "utf8") > 32_000) throw new Error("Pedido de páginas acima do limite recuperável.");
+  assertJsonWithoutDuplicateKeys(body);
+  let value: unknown;
+  try { value = JSON.parse(body); } catch { throw new Error("Pedido de páginas não é JSON puro."); }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Pedido de páginas inválido.");
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).some(key => !["version", "needsPages"].includes(key))
+    || (record.version !== undefined && record.version !== 2)
+    || !Array.isArray(record.needsPages) || record.needsPages.length === 0
+    || record.needsPages.length > MAX_RECOVERABLE_PAGE_REQUEST_IDS
+    || record.needsPages.some(id => typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id))) {
+    throw new Error("Pedido de páginas incompatível com o formato recuperável.");
+  }
+  const unique = [...new Set(record.needsPages as string[])];
+  if (delivery.nextIndex && unique.length === 1 && unique[0] === delivery.nextIndex) return unique;
+  if (delivery.nextIndex && unique.includes(delivery.nextIndex)) throw new Error("Cursor misturado com IDs de página.");
+  const available = new Set([...delivery.available.map(page => page.id), ...delivery.pages.map(page => page.id)]);
+  if (unique.some(id => !available.has(id))) throw new Error("Página solicitada fora do índice desta revisão.");
+  return unique;
+}
+
+function assertJsonWithoutDuplicateKeys(text: string) {
+  let at = 0;
+  let nodes = 0;
+  const whitespace = () => { while (/\s/.test(text[at] ?? "")) at++; };
+  const string = () => {
+    const start = at++;
+    while (at < text.length) {
+      if (text[at] === "\\") { at += 2; continue; }
+      if (text[at++] === '"') return JSON.parse(text.slice(start, at)) as string;
+    }
+    throw new Error("JSON truncado.");
+  };
+  const value = (depth = 0) => {
+    if (depth > 64 || ++nodes > 2_000) throw new Error("Pedido de páginas JSON complexo demais.");
+    whitespace();
+    if (text[at] === "{") {
+      at++; whitespace();
+      const keys = new Set<string>();
+      if (text[at] === "}") { at++; return; }
+      for (;;) {
+        whitespace();
+        if (text[at] !== '"') throw new Error("Chave JSON inválida.");
+        const key = string();
+        if (keys.has(key)) throw new Error("Chave JSON duplicada.");
+        keys.add(key); whitespace();
+        if (text[at++] !== ":") throw new Error("Objeto JSON inválido.");
+        value(depth + 1); whitespace();
+        if (text[at] === "}") { at++; return; }
+        if (text[at++] !== ",") throw new Error("Objeto JSON inválido.");
+      }
+    }
+    if (text[at] === "[") {
+      at++; whitespace();
+      if (text[at] === "]") { at++; return; }
+      for (;;) {
+        value(depth + 1); whitespace();
+        if (text[at] === "]") { at++; return; }
+        if (text[at++] !== ",") throw new Error("Array JSON inválido.");
+      }
+    }
+    if (text[at] === '"') { string(); return; }
+    const primitive = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(text.slice(at));
+    if (!primitive) throw new Error("Valor JSON inválido.");
+    at += primitive[0].length;
+  };
+  value(); whitespace();
+  if (at !== text.length) throw new Error("Dados após o objeto JSON.");
 }
 
 type Omission = { path: string; reason: string; source: "config" | "capture" };

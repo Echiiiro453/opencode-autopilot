@@ -36,3 +36,12 @@
 }
 .strategy-table { width: 100%; border-collapse: collapse; font-size: .875rem; }
 .strategy-table th, .strategy-table td { text-align: left; padding: .7rem; border-bottom: 1px solid #8884; overflow-wrap: anywhere; min-width: 7rem; }
+.debug-export { position: relative; display: inline-flex; }
+.debug-export-popover {
+  position: fixed; z-index: 1000; width: min(310px, calc(100vw - 24px));
+  display: grid; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 10px;
+  background: #fff; box-shadow: 0 10px 32px #0002; color: #242c26;
+}
+.debug-export-popover label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.debug-export-popover select { max-width: 100%; }
+.debug-export-popover small { color: var(--muted); line-height: 1.4; overflow-wrap: anywhere; }

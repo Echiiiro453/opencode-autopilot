@@ -120,7 +120,15 @@ test("API: altera selecao de modelos em tarefa pendente e em execucao", async ()
     const live = await s.post(path, changes);
     assert.equal(live.status, 200);
     const updated = s.store.get(task.id);
-    assert.deepEqual(await live.json(), { ok: true, task: updated });
+    const publicResponse = await live.json() as { ok: boolean; task: Task };
+    assert.equal("verifierPageQueue" in publicResponse.task, false, "IDs de evidência da fila não saem na projeção pública");
+    assert.equal("verifierIndexOffset" in publicResponse.task, false);
+    const { verifierPageQueue: _queue, verifierIndexOffset: _offset,
+      verifierDeliveredPageIds: _deliveredIds, verifierDeliveredPages: _deliveredPages,
+      verifierRequiredPageIds: _required, verifierIndexComplete: _complete,
+      verifierEvidenceBlocked: _blocked, verifierContextRevision: _revision,
+      verifierDispatchContextHash: _dispatchHash, ...publicTask } = updated;
+    assert.deepEqual(publicResponse, { ok: true, task: publicTask });
     assert.deepEqual(updated, { ...updated, ...changes, sessionId: "ses_live", tokens: 321, costUsd: 0.25 });
     assert.equal((await s.post(path, { maxParallelSubagents: 5 })).status, 200);
     assert.equal(s.store.get(task.id).maxParallelSubagents, 5);

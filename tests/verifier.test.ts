@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildVerifierPrompt, parseVerifierReply, validateReferences, verifierEvidence, type VerifierBundle } from "../server/verifier";
-import { completeDelivery, requestProgress } from "../server/etapas-evidence";
+import { completeDelivery, recoverPageRequest, requestProgress } from "../server/etapas-evidence";
+import { MAX_PAGE_REQUEST_IDS, MAX_RECOVERABLE_PAGE_REQUEST_IDS } from "../server/etapas-evidence";
 import { reviewSchema } from "../server/supervised-protocol";
 
 const bundle: VerifierBundle = {
@@ -102,4 +103,46 @@ test("somente evidências exibidas após cortes e redação aceitam citações",
     const ref = cite(path, quote, data);
     assert.throws(() => validateReferences({ ...approved, references: [ref] }, data));
   }
+});
+
+test("REV01/REV02 | contrato de páginas compartilha o teto e o anuncia no prompt", () => {
+  const ids = Array.from({ length: MAX_PAGE_REQUEST_IDS + 1 }, (_, i) => (i + 1).toString(16).padStart(64, "0"));
+  assert.equal(parseVerifierReply(JSON.stringify({ version: 2, needsPages: ids.slice(0, MAX_PAGE_REQUEST_IDS) })).needsPages?.length,
+    MAX_PAGE_REQUEST_IDS);
+  assert.throws(() => parseVerifierReply(JSON.stringify({ version: 2, needsPages: ids })));
+  assert.match(buildVerifierPrompt(bundle), /needsPages[^\n]{0,300}\b12\b|\b12\b[^\n]{0,300}needsPages/i);
+});
+
+test("REV03 | progresso não conta repetição e distingue avanço de cursor", () => {
+  const firstId = "a".repeat(64), secondId = "b".repeat(64), cursor = "c".repeat(64);
+  const delivery = { pages: [{ id: firstId }], available: [{ id: firstId }, { id: secondId }],
+    nextIndex: cursor, nextOffset: 10 } as unknown as import("../server/etapas-evidence").Delivery;
+  const first = requestProgress([firstId], delivery, { rounds: 0, noGain: 0 }, 2);
+  assert.deepEqual({ rounds: first.rounds, noGain: first.noGain, pause: first.pause }, { rounds: 1, noGain: 1, pause: false });
+  assert.equal(requestProgress([firstId], delivery, first, 2).pause, true);
+  assert.equal(requestProgress([secondId], delivery, first, 2).noGain, 0);
+  const advanced = requestProgress([cursor], delivery, first, 2);
+  assert.equal(advanced.noGain, 0);
+  assert.equal(advanced.indexOffset, 10);
+});
+
+test("REV05 | recuperação aceita lote grande elegível, deduplica em ordem e rejeita pedidos ambíguos", () => {
+  const ids = Array.from({ length: 25 }, (_, i) => (i + 1).toString(16).padStart(64, "0"));
+  const delivery = { pages: [], available: ids.map(id => ({ id })) } as unknown as import("../server/etapas-evidence").Delivery;
+  const large = JSON.stringify({ version: 2, needsPages: [...ids.slice(0, 13), ids[2], ids[13]] });
+  assert.deepEqual(recoverPageRequest(large, delivery), [...ids.slice(0, 13), ids[13]]);
+  for (const raw of [
+    `{"version":2,"version":2,"needsPages":["${ids[0]}"]}`,
+    `{"version":2,"needsP\\u0061ges":["${ids[0]}"],"needsPages":["${ids[1]}"]}`,
+    `{"version":2,"needsPages":["${ids[0]}"],"approved":true}`,
+    `{"version":2,"needsPages":["${"f".repeat(64)}"]}`,
+    JSON.stringify({ version: 2, needsPages: Array(MAX_RECOVERABLE_PAGE_REQUEST_IDS + 1).fill(ids[0]) }),
+  ]) assert.throws(() => recoverPageRequest(raw, delivery));
+  const wide = JSON.stringify({ version: 2, needsPages: ids });
+  assert.equal(recoverPageRequest("```json\n" + wide + "\n```", delivery).length, 25);
+  const cursor = "c".repeat(64);
+  const paged = { ...delivery, nextIndex: cursor } as import("../server/etapas-evidence").Delivery;
+  assert.deepEqual(recoverPageRequest(JSON.stringify({ version: 2, needsPages: [cursor, cursor] }), paged), [cursor]);
+  assert.throws(() => recoverPageRequest(JSON.stringify({ version: 2, needsPages: [cursor, ids[0]] }), paged));
+  assert.throws(() => recoverPageRequest(`${"[".repeat(70)}null${"]".repeat(70)}`, delivery));
 });

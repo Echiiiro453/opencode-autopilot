@@ -1,4 +1,5 @@
 import express from "express";
+import packageInfo from "../package.json" with { type: "json" };
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -16,6 +17,7 @@ import { parseSessionExport, SESSION_EXPORT_MAX_BYTES } from "../shared/session-
 import { supervisedRoutes } from "./supervised-routes";
 import { evidenceExclusions } from "./etapas-evidence";
 import { agentId, checkDelegation, modelId, parallelism, selectionEditSchema, subagentModels, subagents } from "./selection";
+import { buildDebugArchive } from "./debug-export";
 
 const optionalSelection = (value: unknown) =>
   typeof value === "string" && !value.trim() ? undefined : value;
@@ -173,6 +175,15 @@ function publicTask(task: Task): Task {
       ...task.verifier, reason: clean(task.verifier.reason),
       references: task.verifier.references?.map(ref => ({ ...ref, path: redact(ref.path) })),
     } : task.verifier,
+    verifierPageQueue: undefined,
+    verifierIndexOffset: undefined,
+    verifierDeliveredPageIds: undefined,
+    verifierDeliveredPages: undefined,
+    verifierRequiredPageIds: undefined,
+    verifierIndexComplete: undefined,
+    verifierEvidenceBlocked: undefined,
+    verifierContextRevision: undefined,
+    verifierDispatchContextHash: undefined,
     revalidation: task.revalidation ? {
       ...task.revalidation, lastPaths: task.revalidation.lastPaths?.map(path => redact(path)),
     } : task.revalidation,
@@ -287,6 +298,7 @@ export class SseHub {
 export function createApp(store: Store, scheduler: Scheduler) {
   const app = express();
   const streams = new SseHub();
+  let debugExportActive = false;
   const snapshot = (): Snapshot => ({
     tasks: store.list().map(publicTask),
     // Eventos também são vista: mensagem redigida, registro original intacto.
@@ -552,6 +564,41 @@ export function createApp(store: Store, scheduler: Scheduler) {
       + ((store.get(task.id).generation ?? 0) !== generationStart ? "\n\nPrévia possivelmente vencida; atualize." : "");
     res.setHeader("Content-Disposition", `attachment; filename="autopilot-${task.id}.md"`);
     res.type("text/markdown").send(sanitizedReport);
+  });
+  app.post("/api/tasks/:id/debug-export", async (req, res) => {
+    const input = z.object({
+      scope: z.enum(["task", "last_incident"]).default("task"),
+      includeService: z.boolean().default(false),
+    }).strict().parse(req.body);
+    const task = store.get(req.params.id);
+    if (debugExportActive) throw new HttpError(409, "Já existe uma exportação de diagnóstico em andamento.");
+    debugExportActive = true;
+    try {
+      // Capture a bounded, task-scoped sequence cut; no provider or workspace reads.
+      const coverage = store.diagnosticCoverage(task.id);
+      const rows = store.latestDiagnosticEvents(task.id, 10_000);
+      const events = rows.map(row => ({ seq: row.seq, at: row.at, data: JSON.parse(row.data) }));
+      const totalReports = store.reportEntryCount(task.id);
+      const reports = store.recentReportEntries(task.id, 2_000);
+      let result: Awaited<ReturnType<typeof buildDebugArchive>>;
+      try {
+        result = await buildDebugArchive(task, reports, events, input, {
+          appVersion: packageInfo.version, nodeVersion: process.version, platform: process.platform,
+        }, { events: coverage.total, reports: totalReports, lostEvents: coverage.lost });
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("limite seguro de 20 MiB"))
+          throw new HttpError(413, "O diagnóstico excede 20 MiB; escolha Último incidente.");
+        throw error;
+      }
+      const shortId = task.id.replaceAll("-", "").slice(0, 8);
+      const date = new Date().toISOString().slice(0, 10);
+      res.status(200);
+      res.setHeader("Content-Type", "application/zip");
+      res.setHeader("Content-Disposition", `attachment; filename="autopilot-debug-${shortId}-${date}.zip"`);
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Content-Length", result.bytes.byteLength);
+      res.end(result.bytes);
+    } finally { debugExportActive = false; }
   });
   supervisedRoutes(app, scheduler.supervisor);
   app.use("/api", (_req, res) => res.status(404).json({ error: "Rota não encontrada." }));

@@ -111,6 +111,8 @@ export function buildVerifierPrompt(bundle: VerifierBundle, delivery = verifierE
     `Revisão: ${bundle.revision.slice(0, 128)}`,
     `Comando de validação: ${command.slice(0, 4000) || "não configurado"}${command.length > 4000 ? " [truncado]" : ""}`,
     contextProtocol,
+    `Estado do contexto: ${pages.length} páginas entregues nesta chamada; ${counts.pending} pendentes; ${available.length} IDs elegíveis visíveis; ${counts.waived} dispensas. Peça no máximo 12 IDs únicos por resposta.`
+      + (available[0] ? ` Exemplo: {"version":2,"needsPages":["${available[0].id}"]}.` : " Nenhum ID elegível visível; avalie as provas presentes sem inventar IDs nem aprovar sem base."),
     bundle.diffsUnavailable ? "Patches indisponíveis nesta sessão." : "",
     delivery.omissions.length ? `Omissões/dispensas (${counts.waived} por configuração; ${delivery.omissions.length} registros): ${JSON.stringify(delivery.omissions.slice(0, 20)).slice(0, 4000)}` : "",
     delivery.nextIndex ? `nextIndex: ${delivery.nextIndex}` : "",

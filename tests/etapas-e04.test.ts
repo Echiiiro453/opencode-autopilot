@@ -263,7 +263,7 @@ test("E04: continue recebe pendências numeradas e referências sem repetir miss
   await scheduler.tick();
   await scheduler.tick();
   for (let i = 0; i < 100 && !fake.repair; i++) await wait(10);
-  assert.equal(fake.readOnly.size, 2);
+  assert.equal(fake.readOnly.size, 1, "as respostas de contexto e parecer continuam na mesma sessão revisora");
   assert.match(fake.repair, /Pendências.*\n1\. Falta cobertura\n2\. Teste o vazio/);
   assert.match(fake.repair, /Referências: instrucoes.txt #[a-f0-9]{64}/);
   assert.doesNotMatch(fake.repair, /#undefined/);

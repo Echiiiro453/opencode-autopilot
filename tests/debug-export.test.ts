@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { test } from "node:test";
+import yauzl from "yauzl";
+import type { Task } from "../shared/types";
+import { buildDebugArchive } from "../server/debug-export";
+
+async function unzip(bytes: Buffer) {
+  const zip = await new Promise<yauzl.ZipFile>((resolve, reject) =>
+    yauzl.fromBuffer(bytes, { lazyEntries: true, validateEntrySizes: true }, (error, file) => error ? reject(error) : resolve(file)));
+  const files = new Map<string, Buffer>();
+  zip.on("entry", entry => {
+    zip.openReadStream(entry, async (error, stream) => {
+      if (error) { zip.emit("error", error); return; }
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+      files.set(entry.fileName, Buffer.concat(chunks));
+      zip.readEntry();
+    });
+  });
+  const done = once(zip, "end");
+  zip.readEntry();
+  await done;
+  return files;
+}
+
+test("D01/D04/D07 | ZIP legível offline, allowlist protege campos privados e manifesto confere hash", async () => {
+  const marker = "SEGREDO_SINTETICO_NAO_EXPORTAR";
+  const task = {
+    id: "real-id-never-exported", title: marker, workspace: `C:\\Users\\andrey\\${marker}`,
+    objective: marker, result: marker, validationOutput: marker, validationCommand: marker,
+    status: "paused", mode: "opencode", autonomy: "full", attempt: 2, cycles: 3,
+    maxAttempts: 5, maxCycles: 10, maxRuntimeMinutes: 0, idleTimeoutMinutes: 0,
+    maxTokens: 0, maxCostUsd: 0, tokens: 12, costUsd: 0.3, generation: 8, updatedAt: 1_800_000_000_000,
+    verifier: { sessionId: marker, promptId: marker, dispatch: "sent", startedAt: 1_800_000_000_000, rounds: 2 },
+    resume: { version: 1, generation: 8, attempt: 2, instructionId: null, resumePhase: "verification",
+      pauseCode: "verifier_transport", executor: { sessionId: marker, promptId: marker, dispatch: "sent", terminalConfirmed: true }, savedAt: 1 },
+  } as unknown as Task;
+  const result = await buildDebugArchive(task, [], [{
+    seq: 42, at: 1_800_000_000_000,
+    data: { operation: "poll_session", result: "error", cause: "timeout", phase: "verification",
+      attempt: 2, cycle: 3, round: 4, dispatch: "confirmed", networkCode: "ETIMEDOUT" },
+  }], { scope: "task", includeService: true }, { appVersion: "0.1.0", nodeVersion: "v22", platform: "win32" });
+  const files = await unzip(result.bytes);
+  assert.ok(files.has("LEIA-ME.md"));
+  assert.ok(files.has("manifest.json"));
+  for (const name of ["timeline.jsonl", "task.json", "review/rounds.jsonl", "review/pages.jsonl",
+    "review/transport.jsonl", "validation/runs.jsonl", "workspace/comparisons.jsonl",
+    "resume/checkpoints.jsonl", "usage.json", "service/health.json", "privacy.json"]) assert.ok(files.has(name), name);
+  const all = [...files].map(([name, data]) => name + data.toString("utf8")).join("\n");
+  assert.ok(!all.includes(marker));
+  assert.ok(!all.includes(task.id));
+  const timeline = files.get("timeline.jsonl")!.toString("utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(timeline[0].operation, "poll_session");
+  assert.equal(timeline[0].cause, "timeout");
+  const manifest = JSON.parse(files.get("manifest.json")!.toString("utf8"));
+  for (const [name, descriptor] of Object.entries(manifest.entries) as [string, { size: number; sha256: string }][]) {
+    const content = files.get(name)!;
+    assert.equal(content.length, descriptor.size);
+    assert.equal(createHash("sha256").update(content).digest("hex"), descriptor.sha256);
+  }
+});

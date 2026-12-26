@@ -11,6 +11,7 @@ import { Scheduler } from '../server/scheduler';
 import { Store, type NewTask } from '../server/store';
 import { resolveWorkspace } from '../server/workspace';
 import type { Task } from '../shared/types';
+import yauzl from 'yauzl';
 
 function newTask(patch: Partial<NewTask> = {}): NewTask {
   return {
@@ -208,6 +209,58 @@ test('app: cria tarefa com workspace resolvido, expoe estado e relatorio', async
   assert.match(report, /# Via API/);
   assert.match(report, /resultado final/);
   assert.match(report, /Tokens reportados: 10/);
+});
+
+test("telemetria tem paginação crescente, limites explícitos e falha de gravação best-effort", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const task = store.create(newTask(), "opencode");
+  for (let i = 0; i < 5; i++) store.recordDiagnostic(task.id, {
+    operation: "poll_session", result: "ok", phase: "verification", attempt: 1, cycle: 0, round: i + 1,
+  });
+  assert.deepEqual(store.diagnosticEvents(task.id, 2, 2).map(row => row.seq), [3, 4]);
+  assert.deepEqual(store.latestDiagnosticEvents(task.id, 2).map(row => row.seq), [4, 5]);
+  assert.throws(() => store.diagnosticEvents(task.id, 0, 0), RangeError);
+  store.db.exec("DROP TABLE diagnostic_events");
+  assert.equal(store.recordDiagnostic(task.id, { operation: "failure", result: "error" }), 0,
+    "falha de telemetria não propaga nem altera o fluxo do trabalho");
+});
+
+test('app: exporta ZIP offline por tarefa, sem alterar a tarefa nem expor texto livre', async t => {
+  const s = await appSetup(t);
+  const task = s.store.create(newTask({ title: 'SEGREDO_SINTETICO', objective: 'OBJETIVO_PRIVADO_SINTETICO' }), 'opencode');
+  s.store.update(task.id, { status: 'paused', reason: 'CAUSA LIVRE PRIVADA' });
+  s.store.recordDiagnostic(task.id, { operation: 'poll_session', result: 'error', cause: 'timeout',
+    phase: 'verification', attempt: 1, dispatch: 'confirmed' });
+  const before = s.store.get(task.id);
+  const response = await postJson(s.base, `/api/tasks/${task.id}/debug-export`, { scope: 'task', includeService: false });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'application/zip');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.match(response.headers.get('content-disposition') ?? '', /^attachment; filename="autopilot-debug-[a-f0-9]{8}-\d{4}-\d{2}-\d{2}\.zip"$/);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const zip = await new Promise<yauzl.ZipFile>((resolve, reject) =>
+    yauzl.fromBuffer(bytes, { lazyEntries: true }, (error, file) => error ? reject(error) : resolve(file)));
+  const names: string[] = [];
+  const contents: Buffer[] = [];
+  zip.on('entry', entry => zip.openReadStream(entry, (error, stream) => {
+    if (error) { zip.emit('error', error); return; }
+    names.push(entry.fileName);
+    const chunks: Buffer[] = [];
+    stream.on('data', chunk => chunks.push(Buffer.from(chunk)));
+    stream.on('end', () => { contents.push(Buffer.concat(chunks)); zip.readEntry(); });
+  }));
+  const finished = new Promise<void>((resolve, reject) => { zip.once('end', resolve); zip.once('error', reject); });
+  zip.readEntry();
+  await finished;
+  assert.ok(names.includes('LEIA-ME.md'));
+  assert.ok(names.includes('timeline.jsonl'));
+  const text = Buffer.concat(contents).toString('utf8');
+  assert.doesNotMatch(text, /SEGREDO_SINTETICO|OBJETIVO_PRIVADO_SINTETICO|CAUSA LIVRE PRIVADA/);
+  const after = s.store.get(task.id);
+  assert.equal(after.generation, before.generation);
+  assert.equal(after.tokens, before.tokens);
+  assert.equal(after.verifier?.sessionId, before.verifier?.sessionId);
 });
 
 test('app: valida entrada, workspace, origem e content-type', async t => {

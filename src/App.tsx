@@ -66,6 +66,78 @@ function Badge({ status }: { status: TaskStatus }) {
   return <span className={`badge ${status}`}><span />{labels[status]}</span>;
 }
 
+function DebugExport({ taskId, compact = false }: { taskId: string; compact?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [scope, setScope] = useState<"task" | "last_incident">("task");
+  const [includeService, setIncludeService] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [position, setPosition] = useState<{ left: number; bottom: number }>({ left: 12, bottom: 12 });
+  const panelId = useId();
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const key = (event: KeyboardEvent) => { if (event.key === "Escape") setOpen(false); };
+    const pointer = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!buttonRef.current?.contains(target) && !panelRef.current?.contains(target)) setOpen(false);
+    };
+    window.addEventListener("keydown", key);
+    window.addEventListener("pointerdown", pointer);
+    return () => { window.removeEventListener("keydown", key); window.removeEventListener("pointerdown", pointer); };
+  }, [open]);
+  function toggle() {
+    if (!open) {
+      const rect = buttonRef.current?.getBoundingClientRect();
+      if (rect) setPosition({ left: Math.max(12, Math.min(rect.left, window.innerWidth - 330)),
+        bottom: Math.max(12, window.innerHeight - rect.top + 8) });
+    }
+    setOpen(value => !value);
+  }
+  async function download() {
+    setBusy(true); setError("");
+    try {
+      const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/debug-export`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope, includeService }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({})) as { error?: string; message?: string };
+        throw new Error(body.error ?? body.message ?? "Não foi possível gerar o diagnóstico.");
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("Content-Disposition") ?? "";
+      const name = /filename="([^"]+)"/i.exec(disposition)?.[1] ?? "autopilot-debug.zip";
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url; anchor.download = name; anchor.click();
+      URL.revokeObjectURL(url);
+      setOpen(false);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Falha ao gerar o diagnóstico.");
+    } finally { setBusy(false); }
+  }
+  return <span className="debug-export">
+    <button ref={buttonRef} type="button" className="button secondary" aria-expanded={open}
+      aria-controls={panelId} onClick={toggle}>
+      <ArrowDownToLine size={15} />{compact ? "Debug ZIP" : "Exportar debug completo (.zip)"}
+    </button>
+    {open && createPortal(<div ref={panelRef} id={panelId} className="debug-export-popover" role="dialog"
+      aria-label="Opções de exportação" style={{ left: position.left, bottom: position.bottom }}>
+      <label>Escopo <select value={scope} onChange={e => setScope(e.target.value as typeof scope)}>
+        <option value="task">Tarefa inteira</option><option value="last_incident">Último incidente</option>
+      </select></label>
+      <label><input type="checkbox" checked={includeService} onChange={e => setIncludeService(e.target.checked)} /> Incluir diagnóstico local do serviço</label>
+      <small>Conteúdo livre, caminhos e credenciais são omitidos. Nada é enviado a terceiros.</small>
+      <button type="button" className="button primary" disabled={busy} onClick={() => void download()}>
+        {busy ? "Gerando…" : "Baixar ZIP"}
+      </button>
+      {error && <small role="alert">{error}</small>}
+    </div>, document.body)}
+  </span>;
+}
+
 type Link = "connecting" | "live" | "offline";
 
 /** Snapshot via SSE. Quando a resposta não é um event-stream (ex.: 500 do proxy durante o reinício do backend),
@@ -306,7 +378,7 @@ export function App() {
           <section className="workflow-strip"><div><span className="workflow-symbol"><Command size={20} /></span><div><h3>Autonomia com direção.</h3><p>Um ciclo simples. Cada etapa registrada.</p></div></div><div className="workflow-steps"><span><Circle size={14} /> Definir</span><ChevronRight size={14} /><span><Play size={13} /> Executar</span><ChevronRight size={14} /><span><ShieldCheck size={14} /> Validar</span><ChevronRight size={14} /><span><FileText size={14} /> Relatar</span></div></section>
         </>}
         {view === "events" && <section className="panel"><div className="section-heading"><div><h2>Histórico de eventos</h2><p>Últimos 150 eventos persistidos. Atualização em tempo real.</p></div><Activity size={20} /></div><Events events={state?.events ?? []} /></section>}
-        {view === "reports" && <section className="panel"><div className="section-heading"><div><h2>Resultados e evidências</h2><p>Relatórios em Markdown com objetivo, resultado e saída da validação.</p></div><FileText size={20} /></div>{tasks.filter(t => ["completed", "failed", "paused", "cancelled"].includes(t.status)).map(task => <div className="report-row" key={task.id}><FileText size={22} /><div><strong>{task.title}</strong><span>{labels[task.status]} · {new Date(task.updatedAt).toLocaleDateString("pt-BR")}</span></div><a className="button secondary" href={`/api/tasks/${task.id}/report`} download><ArrowDownToLine size={15} /> Baixar</a></div>)}{!tasks.some(t => ["completed", "failed", "paused", "cancelled"].includes(t.status)) && <div className="empty-state"><FileText size={32} /><h3>Os resultados vão aparecer aqui.</h3><p>Ao encerrar uma tarefa, o relatório fica disponível para download.</p></div>}</section>}
+        {view === "reports" && <section className="panel"><div className="section-heading"><div><h2>Resultados e evidências</h2><p>Relatórios em Markdown e pacotes locais de diagnóstico.</p></div><FileText size={20} /></div>{tasks.map(task => <div className="report-row" key={task.id}><FileText size={22} /><div><strong>{task.title}</strong><span>{labels[task.status]} · {new Date(task.updatedAt).toLocaleDateString("pt-BR")}</span></div><a className="button secondary" href={`/api/tasks/${task.id}/report`} download><ArrowDownToLine size={15} /> Relatório</a><DebugExport taskId={task.id} compact /></div>)}{!tasks.length && <div className="empty-state"><FileText size={32} /><h3>Os resultados vão aparecer aqui.</h3><p>Relatórios e diagnósticos ficam disponíveis após criar uma tarefa.</p></div>}</section>}
         {view === "limits" && <div className="settings-stack">
           <section className="panel settings-panel"><div className="section-heading"><div><h2>Como usar</h2><p>Do primeiro teste sem custo até a execução real.</p></div><CircleHelp size={20} /></div>
             <ol className="steps">
@@ -1075,7 +1147,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
       </div>
     </section>}
     {error && <div className="notice error" role="alert">{error}<button aria-label="Fechar aviso" onClick={() => setError("")}><X size={16} /></button></div>}
-    <div className="modal-footer detail-actions"><a className="button secondary" href={`/api/tasks/${task.id}/report`} download><ArrowDownToLine size={15} />Relatório</a><div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "flex-end" }}>{["paused", "failed"].includes(task.status) && <button type="button" className={`button ${canResumeByPhase ? "secondary" : "primary"}`} disabled={busy || savingLimits || resumeBusy || resumePlanLoading || !!task.stopRequested || (task.maxAttempts > 0 && task.attempt >= task.maxAttempts)} title={task.maxAttempts > 0 && task.attempt >= task.maxAttempts ? "Limite de tentativas atingido." : undefined} onClick={() => void run(`/api/tasks/${task.id}/retry`)}><Play size={14} />Nova tentativa</button>}{(isActive(task) || ["pending", "paused"].includes(task.status)) && <button type="button" className="button danger" disabled={busy || savingLimits || resumeBusy || !!task.stopRequested} onClick={() => void run(`/api/tasks/${task.id}/cancel`)}><Square size={13} />{task.stopRequested ? "Interrompendo…" : "Cancelar"}</button>}</div></div>
+    <div className="modal-footer detail-actions"><a className="button secondary" href={`/api/tasks/${task.id}/report`} download><ArrowDownToLine size={15} />Relatório</a><DebugExport taskId={task.id} /><div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "flex-end" }}>{["paused", "failed"].includes(task.status) && <button type="button" className={`button ${canResumeByPhase ? "secondary" : "primary"}`} disabled={busy || savingLimits || resumeBusy || resumePlanLoading || !!task.stopRequested || (task.maxAttempts > 0 && task.attempt >= task.maxAttempts)} title={task.maxAttempts > 0 && task.attempt >= task.maxAttempts ? "Limite de tentativas atingido." : undefined} onClick={() => void run(`/api/tasks/${task.id}/retry`)}><Play size={14} />Nova tentativa</button>}{(isActive(task) || ["pending", "paused"].includes(task.status)) && <button type="button" className="button danger" disabled={busy || savingLimits || resumeBusy || !!task.stopRequested} onClick={() => void run(`/api/tasks/${task.id}/cancel`)}><Square size={13} />{task.stopRequested ? "Interrompendo…" : "Cancelar"}</button>}</div></div>
     {validationDialogOpen && <Dialog onClose={() => { if (!resumeBusy) setValidationDialogOpen(false); }} busy={resumeBusy} label={validationLabel}>
       <div className="modal-heading"><div><span className="eyebrow">RETOMADA POR FASE</span><h2 id={validationLabel}>Configurar validação</h2><p>Defina o comando determinístico usado para provar a conclusão desta tarefa pausada.</p></div><button type="button" className="icon-button" aria-label="Fechar" disabled={resumeBusy} onClick={() => setValidationDialogOpen(false)}><X size={20} /></button></div>
       <form onSubmit={saveValidation}>

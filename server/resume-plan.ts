@@ -136,7 +136,7 @@ export function buildCheckpoint(
   task: Task,
   resumePhase: ResumePhase,
   pauseCode: string,
-  extras?: { revision?: string; review?: { invalid: number; transport: number; collections: number }; summary?: ValidationSummaryView },
+  extras?: { revision?: string; review?: { invalid: number; transport: number; collections: number; collectionRounds?: number }; summary?: ValidationSummaryView },
 ): ResumeCheckpoint {
   const executor = {
     sessionId: task.sessionId,
@@ -167,6 +167,7 @@ export function buildCheckpoint(
       review: {
         model: task.verifierModel ?? "",
         rounds: task.verifier?.rounds ?? 0,
+        collectionRounds: extras.review.collectionRounds ?? 0,
         invalidReviews: extras.review.invalid,
         transportErrors: extras.review.transport,
         evidenceCollections: extras.review.collections,

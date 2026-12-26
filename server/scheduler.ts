@@ -5,10 +5,10 @@ import { inventoryHash, normalizeRuntime, runtimeRevision } from "./runtime-poli
 import { activityNote, buildCheckpoint, formatValidationDelta, hashText, matchesProof, planResume,
   proofBinding, runtimeActivity, validationDelta, validationPolicy, type ResumeAction, type ResumePlan, type RevisionContext } from "./resume-plan";
 import { buildVerifierPrompt, parseVerifierReply, validateReferences, verifierEvidence, type VerifierBundle } from "./verifier";
-import { citedPage, contextLimit, requestProgress } from "./etapas-evidence";
+import { citedPage, contextLimit, recoverPageRequest, requestProgress } from "./etapas-evidence";
 import { completionSignal, filterPublicDiffs, reviewDiffs } from "./opencode-public";
 import type { Adapter, SessionSnapshot } from "./adapter";
-import { Store } from "./store";
+import { Store, type DiagnosticEvent } from "./store";
 import { validate, type ValidationResult } from "./validator";
 import { resolveWorkspace } from "./workspace";
 import type { Mode, RevalidationRecurrence, ResumePhase, Task, TaskLimits, TaskSelection, ValidationExecution, ValidationSummaryView } from "../shared/types";
@@ -23,6 +23,34 @@ const consumption = (task: Task, snapshot: Pick<Task, "tokens" | "costUsd">) => 
   tokens: Math.max(task.tokens, snapshot.tokens + (task.verifierUsage?.tokens ?? 0)),
   costUsd: Math.max(task.costUsd, snapshot.costUsd + (task.verifierUsage?.costUsd ?? 0)),
 });
+function diagnosticCause(error: unknown): DiagnosticEvent["cause"] {
+  const seen = new Set<unknown>();
+  let current = error;
+  for (let depth = 0; depth < 4 && current && !seen.has(current); depth++) {
+    seen.add(current);
+    const e = current as { code?: unknown; diagnosticCause?: unknown; name?: unknown; status?: unknown;
+      statusCode?: unknown; response?: { status?: unknown }; cause?: unknown } | null;
+    const explicit = e?.diagnosticCause;
+    if (typeof explicit === "string" && ["session_missing", "session_failed", "not_confirmed", "cancelled", "deadline"].includes(explicit))
+      return explicit as DiagnosticEvent["cause"];
+    const code = typeof e?.code === "string" ? e.code.toUpperCase() : "";
+    const status = Number(e?.status ?? e?.statusCode ?? e?.response?.status);
+    const name = typeof e?.name === "string" ? e.name : "";
+    if (code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT" || name === "TimeoutError" || status === 408) return "timeout";
+    if (code === "ABORT_ERR" || name === "AbortError") return "cancelled";
+    if (code === "ECONNREFUSED") return "connection_refused";
+    if (["ECONNRESET", "EPIPE", "UND_ERR_SOCKET"].includes(code)) return "connection_closed";
+    if (["ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"].includes(code))
+      return "unavailable";
+    if (status === 429) return "rate_limited";
+    if (status === 401) return "unauthorized";
+    if (status === 403) return "forbidden";
+    if (status === 404) return "session_missing";
+    if ([500, 502, 503, 504].includes(status)) return "unavailable";
+    current = e?.cause;
+  }
+  return "unknown";
+}
 
 /** Workspace inventory failed in a distinguishable way (read error vs real change). */
 class InventoryFailure extends Error {
@@ -69,8 +97,9 @@ export class Scheduler {
           if (!this.full(task) || task.stopRequested) this.store.paused = true;
           const current = this.store.get(task.id);
           const savedReview = current.resume?.review
-            ? { invalid: current.resume.review.invalidReviews, transport: current.resume.review.transportErrors, collections: current.resume.review.evidenceCollections }
-            : { invalid: 0, transport: 0, collections: 0 };
+             ? { invalid: current.resume.review.invalidReviews, transport: current.resume.review.transportErrors,
+               collections: current.resume.review.evidenceCollections, collectionRounds: current.resume.review.collectionRounds ?? 0 }
+             : { invalid: 0, transport: 0, collections: 0, collectionRounds: 0 };
           this.store.update(task.id, {
             status: task.stopRequested ?? "paused", stopRequested: null, recoverable, reason,
             resume: buildCheckpoint(current, "verification", "service_restart", { review: savedReview,
@@ -78,7 +107,9 @@ export class Scheduler {
           });
           this.store.event(task.id, reason, "warning");
         });
-        if (task.verifier && task.mode === this.mode) void this.adapter.interrupt(this.verifierSession(task)).catch(() => {});
+        if (task.verifier && task.mode === this.mode
+          && !["sending", "sent"].includes(task.verifier.dispatch))
+          void this.adapter.interrupt(this.verifierSession(task)).catch(() => {});
       } else if (task.status === "validating") {
         const full = task.autonomy !== "supervised" && !task.stopRequested;
         this.store.transaction(() => {
@@ -238,7 +269,11 @@ export class Scheduler {
         .filter(key => describe(task[key]) !== describe(merged[key]))
         .map(key => `${labels[key]}: ${describe(task[key])} → ${describe(merged[key])}`);
       return this.store.transaction(() => {
-        const updated = this.store.update(id, merged);
+        const updated = this.store.update(id, { ...merged,
+          ...(input.verifierModel !== task.verifierModel ? { verifierPageQueue: [], verifierIndexOffset: 0,
+            verifierDeliveredPageIds: [], verifierDeliveredPages: [], verifierRequiredPageIds: [], verifierIndexComplete: false,
+            verifierEvidenceBlocked: false, verifierContextRevision: undefined,
+            verifierDispatchContextHash: undefined } : {}) });
         this.store.event(id, `Seleção de modelos atualizada pelo usuário: ${changes.join("; ") || "sem alterações"}; sessão e consumo preservados. Subagentes/verificador valem a partir do próximo ciclo/etapa.`);
         return updated;
       });
@@ -1230,9 +1265,14 @@ export class Scheduler {
       if (settled.status !== "paused" || settled.stopRequested || this.stopping) {
         throw new HttpError(409, "O estado mudou durante a preparação da revisão.");
       }
-      // The previous reviewer session is stale by definition (restart or pause);
-      // interrupt it best-effort so no orphan review keeps running.
-      if (task.verifier?.sessionId) {
+      const hasBoundContext = !!task.verifierContextRevision;
+      const resumeSessionMode: "new" | "continue" | "reconcile" = task.verifier?.sessionId && hasBoundContext
+        ? ["sending", "sent"].includes(task.verifier.dispatch) ? "reconcile"
+          : (task.verifierPageQueue?.length ?? 0) ? "continue" : "new"
+        : "new";
+      // Never interrupt an in-flight/confirmed dispatch or a queued continuation
+      // before reconciling it.
+      if (task.verifier?.sessionId && resumeSessionMode === "new") {
         try { await this.adapter.interrupt(this.verifierSession(task)); } catch { /* best effort */ }
       }
       const checkpoint = task.resume;
@@ -1255,13 +1295,15 @@ export class Scheduler {
             cases: basisSummary.cases?.map(item => ({ name: item.name, status: item.ok ? "passed" : "failed" })) }
         : undefined;
       const restored = checkpoint?.review
-        ? { invalid: checkpoint.review.invalidReviews, transport: checkpoint.review.transportErrors, collections: checkpoint.review.evidenceCollections }
+        ? { invalid: checkpoint.review.invalidReviews, transport: checkpoint.review.transportErrors,
+          collections: checkpoint.review.evidenceCollections, collectionRounds: checkpoint.review.collectionRounds ?? 0 }
         : undefined;
       // A resumed review gets its own runtime window instead of inheriting an expired one.
-      const prepared = this.prepareVerifier(task, task.validationOutput, true, manual);
+      const sessionMode = resumeSessionMode;
+      const prepared = this.prepareVerifier(task, task.validationOutput, true, manual, restored, sessionMode);
       this.armValidationTimeout(prepared, controller);
       const job = this.verify(prepared, "Retomada por fase: revisão repetida sem nova execução do executor.",
-        controller.signal, summary, restored, manual, capture && { workspace, capture }).finally(() => {
+        controller.signal, summary, restored, manual, capture && { workspace, capture }, sessionMode).finally(() => {
         clearTimeout(this.validationTimers.get(id));
         this.validationTimers.delete(id);
         this.validations.delete(id);
@@ -1345,24 +1387,40 @@ export class Scheduler {
 
   private prepareVerifier(task: Task, validationOutput: string, refreshWindow = false,
     manual = task.status === "verifying" && !!task.verifier?.manual,
-    review?: { invalid: number; transport: number; collections: number }) {
-    const rounds = (task.verifier?.rounds ?? 0) + 1;
+    review?: { invalid: number; transport: number; collections: number; collectionRounds?: number },
+    sessionMode: "new" | "continue" | "reconcile" = "new") {
+    const rounds = sessionMode === "reconcile" ? task.verifier?.rounds ?? 0 : (task.verifier?.rounds ?? 0) + 1;
     const reason = `Verificador independente acionado antes da conclusão (rodada ${rounds}).`;
     return this.store.transaction(() => {
       const current = this.store.get(task.id);
       const next = this.store.update(task.id, {
         status: "verifying", reason, validationOutput,
         ...(refreshWindow ? { startedAt: Date.now(), lastActivityAt: Date.now() } : {}),
-        verifier: {
+        verifier: sessionMode !== "new" && task.verifier ? {
+          ...task.verifier,
+          ...(sessionMode === "continue" ? {
+            promptId: `msg_${randomUUID().replaceAll("-", "")}`, dispatch: "prepared" as const,
+          } : { dispatch: task.verifier.dispatch }),
+          startedAt: Date.now(), endedAt: undefined,
+           verdict: undefined, reason: sessionMode === "reconcile"
+             ? "Reconciliação da mesma sessão; nenhum prompt será reenviado."
+             : "Pedido de contexto complementar na mesma sessão de revisão.", manual,
+          rounds,
+        } : {
           sessionId: `ses_${randomUUID().replaceAll("-", "")}`, promptId: `msg_${randomUUID().replaceAll("-", "")}`,
           dispatch: "prepared", startedAt: Date.now(), rounds, manual,
           reason: task.verifier?.verdict === "rejected" ? `Reprovação anterior: ${task.verifier.reason}` : undefined,
         },
+        ...(sessionMode === "new" ? { verifierPageQueue: [], verifierIndexOffset: 0,
+          verifierDeliveredPageIds: [], verifierDeliveredPages: [], verifierRequiredPageIds: [], verifierIndexComplete: false,
+          verifierEvidenceBlocked: false, verifierContextRevision: undefined,
+          verifierDispatchContextHash: undefined } : {}),
         resume: buildCheckpoint(current, "verification", "verification_started", {
           revision: current.status === "running" ? undefined : current.resume?.basis?.revision,
           summary: current.resume?.basis?.validationSummary,
-          review: review ?? (current.resume?.review ? { invalid: current.resume.review.invalidReviews,
-            transport: current.resume.review.transportErrors, collections: current.resume.review.evidenceCollections } : undefined),
+           review: review ?? (current.resume?.review ? { invalid: current.resume.review.invalidReviews,
+             transport: current.resume.review.transportErrors, collections: current.resume.review.evidenceCollections,
+             collectionRounds: current.resume.review.collectionRounds ?? 0 } : undefined),
         }),
       });
       this.store.event(task.id, reason);
@@ -1428,10 +1486,12 @@ export class Scheduler {
       this.recordVerifierUsage(check(), snapshot);
       check();
       if (snapshot.awaitingInput) throw new ConfigurationError("Verificador solicitou intervenção em uma sessão somente leitura.");
-      if (snapshot.exists === false) throw new Error("Sessão do verificador não encontrada.");
+      if (snapshot.exists === false)
+        throw Object.assign(new Error("Sessão do verificador não encontrada."), { diagnosticCause: "session_missing" });
       if (!snapshot.active && snapshot.outcome) {
         if (snapshot.outcome !== "succeeded" || !snapshot.received || snapshot.promptReceived === false) {
-          throw new Error("Sessão do verificador encerrada sem sucesso ou sem confirmação de entrega.");
+          throw Object.assign(new Error("Sessão do verificador encerrada sem sucesso ou sem confirmação de entrega."),
+            { diagnosticCause: snapshot.outcome !== "succeeded" ? "session_failed" : "not_confirmed" });
         }
         return snapshot.latestResult ?? "";
       }
@@ -1440,15 +1500,17 @@ export class Scheduler {
   }
 
   private async verify(task: Task, completionReason: string, signal: AbortSignal,
-    summary?: ValidationResult, restored?: { invalid: number; transport: number; collections: number }, manual = false,
-    prepared?: { workspace: string; capture: ReturnType<typeof runtimeRevision> }) {
+    summary?: ValidationResult, restored?: { invalid: number; transport: number; collections: number; collectionRounds?: number }, manual = false,
+    prepared?: { workspace: string; capture: ReturnType<typeof runtimeRevision> },
+    sessionMode: "new" | "continue" | "reconcile" = "new") {
     const { id } = task;
     let hash = task.resume?.basis?.revision;
     let observations: Record<string, string> | undefined;
     let inventory: Record<string, { hash: string; size: number }> = {};
     let invalid = restored?.invalid ?? 0;
     let transportErrors = restored?.transport ?? 0;
-    let progress = { rounds: 0, noGain: restored?.collections ?? 0 };
+    let progress = { rounds: restored?.collectionRounds ?? 0, noGain: restored?.collections ?? 0 };
+    let activeOperation: DiagnosticEvent["operation"] = "phase";
     const check = () => {
       const current = this.store.get(id);
       signal.throwIfAborted();
@@ -1462,16 +1524,19 @@ export class Scheduler {
     };
     const pause = (reason: string, code: string, recoverable = false) => {
       const current = this.store.get(id);
+      const preserveDispatch = code === "verifier_transport"
+        && ["sending", "sent"].includes(current.verifier?.dispatch ?? "");
       this.store.transaction(() => {
         this.store.update(id, {
           status: current.stopRequested ?? "paused", stopRequested: null, reason,
           recoverable: current.stopRequested ? current.recoverable : recoverable,
           ...(!current.verifier?.verdict && !current.stopRequested ? {
-            verifier: { ...current.verifier!, dispatch: "done", verdict: "error", reason, endedAt: Date.now() },
+            verifier: { ...current.verifier!, dispatch: preserveDispatch ? current.verifier!.dispatch : "done",
+              verdict: "error", reason, endedAt: Date.now() },
           } : {}),
           resume: buildCheckpoint(current, "verification", code, {
             revision: hash,
-            review: { invalid, transport: transportErrors, collections: progress.noGain },
+            review: { invalid, transport: transportErrors, collections: progress.noGain, collectionRounds: progress.rounds },
             summary: summary ? {
               ok: summary.ok, exitCode: summary.exitCode ?? null,
               cases: summary.cases?.map(item => ({ name: item.name, ok: item.status === "passed" })),
@@ -1520,20 +1585,41 @@ export class Scheduler {
       // sufficient to bind citations to the same review across all its pages.
       const citationRevision = Object.keys(inventory).some(path => sensitive(path) && !Object.hasOwn(observations ?? {}, path))
         ? createHash("sha256").update(task.lastValidation?.id ?? task.verifier!.promptId).digest("hex") : baseHash;
+      const contextState = this.store.get(id);
+      if (sessionMode === "reconcile" && contextState.verifierContextRevision !== citationRevision) {
+        throw new InventoryFailure("Checkpoint anterior sem vínculo verificável entre sessão e evidências; descarte a sessão incerta e inicie uma revisão nova.",
+          "workspace_read_error");
+      }
+      if (contextState.verifierContextRevision !== citationRevision) {
+        this.store.update(id, { verifierContextRevision: citationRevision, verifierPageQueue: [],
+          verifierIndexOffset: 0, verifierDeliveredPageIds: [], verifierDeliveredPages: [], verifierRequiredPageIds: [],
+          verifierIndexComplete: false, verifierEvidenceBlocked: false, verifierDispatchContextHash: undefined });
+      }
       transport = true;
       // Retry reads and creation with the same session ID. A send with uncertain
       // delivery is never blindly replayed.
-      const retryRead = async <T>(read: () => Promise<T>) => {
+      const retryRead = async <T>(operation: "session_detail" | "create_session" | "poll_session", read: () => Promise<T>) => {
         for (;;) {
           check();
-          try { return await read(); } catch (error) {
+          const started = performance.now();
+          this.store.recordDiagnostic(id, { operation, result: "started", phase: "verification",
+            attempt: task.attempt, cycle: task.cycles });
+          try {
+            const result = await read();
+            this.store.recordDiagnostic(id, { operation, result: "ok", phase: "verification",
+              attempt: task.attempt, cycle: task.cycles, durationMs: performance.now() - started });
+            return result;
+          } catch (error) {
+            this.store.recordDiagnostic(id, { operation, result: "error", cause: diagnosticCause(error),
+              phase: "verification", attempt: task.attempt, cycle: task.cycles, durationMs: performance.now() - started });
             check();
             if (error instanceof ConfigurationError || ++transportErrors >= (task.maxTransportErrors || 3)) throw error;
             this.store.event(id, `Erro de transporte do verificador; nova tentativa ${transportErrors}.`, "warning");
           }
         }
       };
-      const detail = this.adapter.sessionDetail ? await retryRead(() => this.adapter.sessionDetail!(task)) : undefined;
+      activeOperation = "session_detail";
+      const detail = this.adapter.sessionDetail ? await retryRead("session_detail", () => this.adapter.sessionDetail!(task)) : undefined;
       const bundle: VerifierBundle = {
         objective: objective(task), instructions: task.instructionsMarkdown ?? "", result: task.result,
         validationCommand: task.validationCommand, validationOutput: task.validationOutput,
@@ -1547,43 +1633,137 @@ export class Scheduler {
       if (!this.adapter.sendText) throw new ConfigurationError("Adaptador sem suporte ao verificador.");
       for (;;) {
         check();
-        const delivery = verifierEvidence(bundle);
-        const prompt = buildVerifierPrompt(bundle, delivery);
+        bundle.indexOffset = this.store.get(id).verifierIndexOffset ?? 0;
+        const queueBefore = this.store.get(id).verifierPageQueue ?? [];
+        const currentBatch = queueBefore.slice(0, 12);
+        bundle.needsPages = currentBatch.length ? currentBatch : undefined;
+        activeOperation = "build_evidence";
+        let delivery: ReturnType<typeof verifierEvidence>;
+        let prompt: string;
+        try {
+          delivery = verifierEvidence(bundle);
+          this.store.recordDiagnostic(id, { operation: "build_evidence", result: "ok", phase: "verification",
+            attempt: task.attempt, cycle: task.cycles, detailCount: delivery.pages.length });
+          activeOperation = "build_prompt";
+          prompt = buildVerifierPrompt(bundle, delivery);
+          this.store.recordDiagnostic(id, { operation: "build_prompt", result: "ok", phase: "verification",
+            attempt: task.attempt, cycle: task.cycles, detailCount: delivery.pages.length });
+        } catch {
+          this.store.recordDiagnostic(id, { operation: activeOperation, result: "error", cause: "local_prepare",
+            phase: "verification", attempt: task.attempt, cycle: task.cycles });
+          throw new InventoryFailure("Não foi possível preparar as evidências locais para a revisão.", "workspace_read_error");
+        }
+        const dispatchContextHash = hashText(prompt);
+        if (sessionMode === "reconcile" && contextState.verifierDispatchContextHash !== dispatchContextHash) {
+          throw new InventoryFailure("A sessão incerta não corresponde ao contexto enviado; descarte-a antes de iniciar revisão nova.",
+            "workspace_read_error");
+        }
         transport = true;
         const session = this.verifierSession(task);
         const state = { ...task.verifier!, evidence: { revision: citationRevision,
           pending: delivery.counts.pending, waived: delivery.counts.waived,
           exclusions: delivery.omissions.filter(o => o.source === "config").map(o => ({ path: o.path, source: "config" as const })),
         } };
-        await retryRead(() => this.adapter.create(session, { readOnly: true }));
-        check();
-        this.store.update(id, { verifier: { ...state, dispatch: "sending" } });
-        await this.adapter.sendText(session, prompt);
-        check();
-        this.store.update(id, { verifier: { ...state, dispatch: "sent" } });
-        const reply = await retryRead(() => this.pollVerifier(session, signal, check));
+        if (sessionMode === "new") {
+          activeOperation = "create_session";
+          await retryRead("create_session", () => this.adapter.create(session, { readOnly: true }));
+          check();
+        }
+        if (sessionMode !== "reconcile") {
+          this.store.update(id, { verifierDispatchContextHash: dispatchContextHash,
+            verifier: { ...state, dispatch: "sending" } });
+          activeOperation = "send_prompt";
+          const sendStarted = performance.now();
+          this.store.recordDiagnostic(id, { operation: "send_prompt", result: "started", phase: "verification",
+            attempt: task.attempt, cycle: task.cycles, dispatch: "sending" });
+          try {
+            await this.adapter.sendText(session, prompt);
+            this.store.recordDiagnostic(id, { operation: "send_prompt", result: "ok", phase: "verification",
+              attempt: task.attempt, cycle: task.cycles, durationMs: performance.now() - sendStarted, dispatch: "confirmed" });
+          } catch (error) {
+            this.store.recordDiagnostic(id, { operation: "send_prompt", result: "uncertain", cause: diagnosticCause(error),
+              phase: "verification", attempt: task.attempt, cycle: task.cycles, durationMs: performance.now() - sendStarted,
+              dispatch: "uncertain" });
+            throw error;
+          }
+          check();
+          this.store.update(id, { verifier: { ...state, dispatch: "sent" } });
+        }
+        sessionMode = "continue";
+        activeOperation = "poll_session";
+        const reply = await retryRead("poll_session", () => this.pollVerifier(session, signal, check));
         transport = false;
+        const afterPoll = this.store.get(id);
+        this.store.update(id, {
+          verifierDeliveredPageIds: [...new Set([...(afterPoll.verifierDeliveredPageIds ?? []), ...delivery.pages.map(page => page.id)])],
+          verifierDeliveredPages: [...new Map([...(afterPoll.verifierDeliveredPages ?? []), ...delivery.pages]
+            .map(page => [page.id, page] as const)).values()].slice(-120),
+          verifierRequiredPageIds: [...new Set([...(afterPoll.verifierRequiredPageIds ?? []), ...delivery.requiredExcerpts])],
+          verifierIndexComplete: !!afterPoll.verifierIndexComplete
+            || (!delivery.nextIndex && !delivery.indexTruncated && delivery.unindexedFiles === 0),
+          verifierEvidenceBlocked: !!afterPoll.verifierEvidenceBlocked
+            || delivery.omissions.some(item => item.source !== "config") || delivery.unindexedFiles > 0,
+        });
         let verdict: ReturnType<typeof validateReferences> | undefined;
         let needsPages: string[] | undefined;
+        let recoveredPages: string[] | undefined;
         // Motivo específico do parecer inválido, sem resposta bruta nem segredos:
         // formato fora do esperado ≠ referência/página inválida ≠ transporte.
         let invalidReason = "Resposta ou referências inválidas.";
+        activeOperation = "parse_reply";
         try {
           const parsed = parseVerifierReply(reply);
           if (parsed.needsPages) needsPages = parsed.needsPages;
           else if ("approved" in parsed) {
-            try { verdict = validateReferences(parsed, bundle, delivery); }
+            try {
+              const refs = parsed.references;
+              const ids = refs.flatMap(ref => ref.pageId ? [ref.pageId] : []);
+              const pageStore = this.store.get(id);
+              const delivered = new Set(pageStore.verifierDeliveredPageIds ?? []);
+              if (parsed.approved && ids.some(pageId => !delivered.has(pageId))) {
+                throw new Error("O parecer cita página não confirmada como entregue nesta sessão.");
+              }
+              if (queueBefore.length > currentBatch.length) {
+                throw new Error("Ainda há páginas solicitadas aguardando entrega.");
+              }
+              const deliveredPages = pageStore.verifierDeliveredPages ?? [];
+              const cited = { ...delivery,
+                pages: [...new Map([...delivery.pages, ...deliveredPages].map(page => [page.id, page] as const)).values()] };
+              const required = pageStore.verifierRequiredPageIds ?? [];
+              const complete = !!pageStore.verifierIndexComplete && !pageStore.verifierEvidenceBlocked
+                && required.every(pageId => delivered.has(pageId));
+              const accumulated = {
+                ...cited,
+                counts: { ...cited.counts, pending: complete ? 0 : 1 },
+                indexTruncated: !complete,
+                unindexedFiles: pageStore.verifierEvidenceBlocked ? 1 : complete ? 0 : 1,
+                nextIndex: complete ? undefined : "pending-review-context",
+                omissions: pageStore.verifierEvidenceBlocked
+                  ? [...cited.omissions, { path: "@protegido", reason: "Evidência obrigatória indisponível.", source: "capture" as const }]
+                  : cited.omissions,
+                requiredExcerpts: required,
+              };
+              verdict = validateReferences(parsed, bundle, accumulated);
+            }
             catch (error) {
               invalidReason = `Referência ou página inválida no parecer do verificador: ${redact(error instanceof Error ? error.message : "referência não confere").slice(0, 300)}`;
             }
           }
         } catch (error) {
-          invalidReason = `Resposta do verificador fora do formato esperado: ${redact(error instanceof Error ? error.message : "formato não reconhecido").slice(0, 300)}`;
+          try { recoveredPages = recoverPageRequest(reply, delivery); }
+          catch {
+            invalidReason = `Resposta do verificador fora do formato esperado: ${redact(error instanceof Error ? error.message : "formato não reconhecido").slice(0, 300)}`;
+          }
         }
+        needsPages ??= recoveredPages;
+        this.store.recordDiagnostic(id, { operation: "parse_reply", result: verdict || needsPages ? "ok" : "error",
+          cause: verdict || needsPages ? undefined : "invalid_contract", phase: "verification",
+          attempt: task.attempt, cycle: task.cycles, round: progress.rounds + 1 });
         const current = check();
         if (task.validationCommand && !this.validationProofValid(current))
           throw new InventoryFailure("Prova incompatível durante a revisão; valide novamente.", "workspace_read_error");
         let final: ReturnType<typeof runtimeRevision>;
+        activeOperation = "compare_workspace";
         try {
           final = runtimeRevision(workspace, task.runtimePolicy);
         } catch (error) {
@@ -1595,6 +1775,9 @@ export class Scheduler {
         const comparison = final.hash !== baseHash
           ? `O projeto mudou durante a verificação (${this.inventoryDelta(inventory, final.files)}); o parecer foi descartado.`
           : "Validação preservada. Nenhum arquivo da entrega mudou durante a revisão.";
+        this.store.recordDiagnostic(id, { operation: "compare_workspace", result: final.hash === baseHash ? "ok" : "error",
+          cause: final.hash === baseHash ? undefined : "workspace_changed", phase: "verification",
+          attempt: task.attempt, cycle: task.cycles, round: progress.rounds });
         if (current.lastValidation && task.validationCommand) {
           this.store.update(id, { lastValidation: { ...current.lastValidation, reviewComparison: `C→D: ${comparison}${activity}` } });
         }
@@ -1606,20 +1789,44 @@ export class Scheduler {
         if (activity) this.store.event(id, comparison + activity);
         if (needsPages) {
           try {
-            const next = requestProgress(needsPages, delivery, progress, task.maxEvidenceCollections);
+            const knownDelivered = new Set(this.store.get(id).verifierDeliveredPageIds ?? []);
+            const progressDelivery = { ...delivery, pages: [...delivery.pages,
+              ...[...knownDelivered].filter(pageId => !delivery.pages.some(page => page.id === pageId))
+                .map(pageId => ({ id: pageId } as typeof delivery.pages[number]))] };
+            const next = requestProgress(needsPages, progressDelivery, progress, task.maxEvidenceCollections);
             if (next.pause) return pause(contextLimit, "verifier_no_progress");
             progress = next;
             bundle.indexOffset = next.indexOffset;
-            if (!next.indexOffset) bundle.needsPages = needsPages;
+            if (!next.indexOffset) {
+              const pending = needsPages.filter(pageId => !knownDelivered.has(pageId));
+              const queued = queueBefore.slice(currentBatch.length);
+              const mergedQueue = [...new Set([...queued, ...pending])];
+              if (mergedQueue.length > 120) return pause("Fila de páginas excedeu o teto seguro de 120 IDs recuperáveis.", "verifier_page_queue_limit");
+              this.store.update(id, { verifierPageQueue: mergedQueue, verifierIndexOffset: 0 });
+              bundle.needsPages = undefined;
+            } else {
+              this.store.update(id, { verifierIndexOffset: next.indexOffset, verifierPageQueue: queueBefore.slice(currentBatch.length) });
+              bundle.needsPages = undefined;
+            }
           } catch { return pause("Página solicitada fora do índice da revisão.", "verifier_page_invalid"); }
           task = this.prepareVerifier(current, current.validationOutput, false, manual,
-            { invalid, transport: transportErrors, collections: progress.noGain });
+            { invalid, transport: transportErrors, collections: progress.noGain, collectionRounds: progress.rounds }, "continue");
+          sessionMode = "continue";
+          continue;
+        }
+        const remainingQueue = queueBefore.slice(currentBatch.length);
+        if (remainingQueue.length) {
+          this.store.update(id, { verifierPageQueue: remainingQueue });
+          task = this.prepareVerifier(current, current.validationOutput, false, manual,
+            { invalid, transport: transportErrors, collections: progress.noGain, collectionRounds: progress.rounds }, "continue");
+          sessionMode = "continue";
           continue;
         }
         const outcome = verdict ? verdict.approved ? "approved" : "rejected" : "invalid";
         const explanation = verdict ? redact(verdict.justification) : invalidReason;
         const settled = this.store.transaction(() => {
           const updated = this.store.update(id, {
+            verifierPageQueue: [], verifierIndexOffset: 0,
             verifier: { ...current.verifier!, dispatch: "done", endedAt: Date.now(), verdict: outcome, reason: explanation,
               references: verdict?.references.map(({ path, pageId }) => ({ path: redact(path), pageId })) },
           });
@@ -1634,7 +1841,8 @@ export class Scheduler {
         if (!verdict) {
           if (++invalid >= (task.maxInvalidReviews || 3)) return pause(`Verificador não produziu veredito válido após ${invalid} respostas inválidas. Último motivo: ${explanation}`, "verifier_invalid_reviews");
           task = this.prepareVerifier(settled, task.validationOutput, false, manual,
-            { invalid, transport: transportErrors, collections: progress.noGain });
+            { invalid, transport: transportErrors, collections: progress.noGain, collectionRounds: progress.rounds }, "continue");
+          sessionMode = "continue";
           continue;
         }
         if (verdict.approved) return;
@@ -1663,8 +1871,13 @@ export class Scheduler {
         return;
       }
     } catch (error) {
-      try { await this.adapter.interrupt(this.verifierSession(task)); } catch { /* best effort */ }
       const current = this.store.get(id);
+      const keepForReconciliation = transport
+        && !(error instanceof ConfigurationError)
+        && ["sending", "sent"].includes(current.verifier?.dispatch ?? "");
+      if (!keepForReconciliation || current.stopRequested) {
+        try { await this.adapter.interrupt(this.verifierSession(task)); } catch { /* best effort */ }
+      }
       if (current.stopRequested) {
         const limitReason = this.limit(current);
         return pause(current.reason === "Interrupção solicitada; aguardando confirmação." ? "Verificação interrompida." : current.reason,
@@ -1680,7 +1893,11 @@ export class Scheduler {
         return pause(error.message, error.code);
       }
       if (error instanceof ConfigurationError) return pause(error.message, "verifier_config");
-      if (transport) return pause("Falha de comunicação com o verificador. Confira a sessão de revisão antes de retomar.", "verifier_transport");
+      this.store.recordDiagnostic(id, { operation: activeOperation, result: "error",
+        cause: error instanceof InventoryFailure ? error.code : diagnosticCause(error),
+        phase: "verification", attempt: task.attempt, cycle: task.cycles,
+        dispatch: current.verifier?.dispatch === "sent" ? "confirmed" : current.verifier?.dispatch === "sending" ? "uncertain" : undefined });
+      if (transport) return pause("Falha ao consultar a comunicação com o verificador. Confira a sessão de revisão antes de retomar.", "verifier_transport");
       return pause(failure, "workspace_read_error");
     }
   }

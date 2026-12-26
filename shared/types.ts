@@ -74,6 +74,7 @@ export interface ResumeCheckpoint {
   review?: {
     model: string;
     rounds: number;
+    collectionRounds?: number;
     invalidReviews: number;
     transportErrors: number;
     evidenceCollections: number;
@@ -199,6 +200,17 @@ export interface Task {
   /** Separate AI that will double-check completion before the task ends. */
   verifierModel?: string;
   verifier?: VerifierState;
+  /** Durable allowlisted page IDs requested by the current independent review. */
+  verifierPageQueue?: string[];
+  verifierIndexOffset?: number;
+  verifierDeliveredPageIds?: string[];
+  verifierDeliveredPages?: Array<{ id: string; revision: string; path: string; start: number; end: number;
+    startLine: number; endLine: number; text: string }>;
+  verifierRequiredPageIds?: string[];
+  verifierIndexComplete?: boolean;
+  verifierEvidenceBlocked?: boolean;
+  verifierContextRevision?: string;
+  verifierDispatchContextHash?: string;
   /** Total das sessões de verificação desta tentativa, separado do contador do executor. */
   verifierUsage?: { tokens: number; costUsd: number };
   createdAt: number;

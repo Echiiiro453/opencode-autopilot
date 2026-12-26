@@ -7,7 +7,9 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { initialPrompt, type Adapter, type AutoResolveResult, type SessionSnapshot } from '../server/adapter';
 import { Scheduler } from '../server/scheduler';
-import { normalizeRuntime } from '../server/runtime-policy';
+import { normalizeRuntime, runtimeRevision } from '../server/runtime-policy';
+import { buildVerifierPrompt, verifierEvidence } from '../server/verifier';
+import { hashText } from '../server/resume-plan';
 import { telegramTaskAlerts, taskStatusObserver } from '../server/telegram';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -26,6 +28,7 @@ class FakeAdapter implements Adapter {
   created: Task[] = [];
   readOnly = new Set<string>();
   prompts = new Map<string, string>();
+  sent: Array<{ sessionId: string; promptId: string; text: string }> = [];
   snapshots = new Map<string, Partial<SessionSnapshot>>();
   interrupted: string[] = [];
   verifierReply?: (task: Task) => Partial<SessionSnapshot>;
@@ -44,6 +47,7 @@ class FakeAdapter implements Adapter {
   }
   async sendText(task: Task, text: string) {
     this.prompts.set(task.promptId!, text);
+    this.sent.push({ sessionId: task.sessionId!, promptId: task.promptId!, text });
     if (this.verifierReply) {
       const reply = this.verifierReply(task);
       const id = text.match(/--- \*?([a-f0-9]{64}) \d+-\d+ resultado-execucao\.txt/)?.[1];
@@ -586,6 +590,15 @@ const approval = JSON.stringify({ approved: true, justification: 'Conferido', ga
 const rejection = JSON.stringify({ approved: false, justification: 'Falta cobertura', gaps: ['Teste o caso vazio'] });
 const finished = (activityKey = 'a1') => snap({ active: false, outcome: 'succeeded', activityKey,
   result: 'Resultado público\nAUTOPILOT_DONE', tokens: 20, costUsd: 0.1 });
+function approvalFor(task: Task, workspace = task.workspace) {
+  const bundle = { objective: task.objective, instructions: task.instructionsMarkdown ?? "", result: task.result,
+    validationCommand: task.validationCommand, validationOutput: task.validationOutput,
+    diffs: [{ file: "a.ts", patch: "+feito" }], diffsTruncated: false,
+    revision: runtimeRevision(workspace, task.runtimePolicy).hash };
+  const page = verifierEvidence(bundle).pages.find(item => item.path === "resultado-execucao.txt")!;
+  return JSON.stringify({ approved: true, justification: "Conferido", gaps: [],
+    references: [{ path: page.path, quote: "Resultado público", pageId: page.id }] });
+}
 
 async function verifying(t: TestContext, patch: Partial<NewTask> = {}) {
   const s = await setup(t);
@@ -633,12 +646,12 @@ for (const approve of [true, false]) test(`verificador reprova e ${approve ? 'ap
   assert.match(s.task().reason, /Verificador/);
 });
 
-test('verificador ignora resultado cumulativo, tenta três sessões e pausa sem veredito válido', async t => {
+test('verificador ignora resultado cumulativo, tenta três respostas na mesma sessão e pausa sem veredito válido', async t => {
   const s = await verifying(t);
   s.adapter.verifierReply = task => ({ result: approval, latestResult: task.verifier!.rounds === 1 ? 'inválido' : approval.replace('Resultado público', 'inventado') });
   await s.scheduler.tick();
   await waitFor('inválido', () => s.task().status === 'paused');
-  assert.equal(s.adapter.readOnly.size, 3);
+  assert.equal(s.adapter.readOnly.size, 1);
   assert.equal(s.adapter.prompts.size, 3);
   assert.equal(s.task().verifier?.verdict, 'invalid');
   assert.equal(s.task().recoverable, false);
@@ -690,19 +703,27 @@ for (const mode of ['demo', 'opencode'] as const) test(`${mode}: sem verificaç�
   assert.equal(s.adapter.created.length, 1);
 });
 
-test('restart verifying preserva verificador e provas e repete somente a revisão', async t => {
+test('restart verifying preserva despacho e reconcilia a mesma sessão sem reenviar', async t => {
   const s = await setup(t);
   const db = join(s.root, 'data', 'restart.sqlite');
   const before = new Store(db);
   const { id } = addTask(before, { verifierModel: 'p/revisor' });
+  const rootWorkspace = join(s.root, 'proj');
+  const startingResult = 'Resultado público\nAUTOPILOT_DONE';
+  const citationRevision = runtimeRevision(rootWorkspace).hash;
+  const sentPrompt = buildVerifierPrompt({ objective: before.get(id).objective, instructions: "",
+    result: startingResult, validationCommand: "", validationOutput: "",
+    diffs: [{ file: "a.ts", patch: "+feito" }], diffsTruncated: false, diffsUnavailable: false,
+    revision: citationRevision });
   before.update(id, { status: 'verifying', attempt: 1, dispatch: 'sent', sessionId: 'ses_x', promptId: 'msg_x', startedAt: Date.now(),
-    result: 'Resultado público\nAUTOPILOT_DONE',
-    verifier: { sessionId: 'ses_antiga', promptId: 'msg_antiga', dispatch: 'sent', startedAt: Date.now(), rounds: 1 } });
+    result: startingResult,
+    verifier: { sessionId: 'ses_antiga', promptId: 'msg_antiga', dispatch: 'sent', startedAt: Date.now(), rounds: 1 },
+    verifierContextRevision: citationRevision, verifierDispatchContextHash: hashText(sentPrompt) });
   before.close();
   const store = new Store(db);
   const scheduler = new Scheduler(store, s.adapter, 'opencode', s.root);
   s.adapter.snapshot = finished();
-  s.adapter.verifierReply = () => ({ latestResult: approval });
+  s.adapter.snapshots.set('ses_antiga', { ...finished(), latestResult: approvalFor(store.get(id), join(s.root, 'proj')), promptReceived: true });
   store.paused = true;
   scheduler.start();
   try {
@@ -714,24 +735,78 @@ test('restart verifying preserva verificador e provas e repete somente a revisã
     assert.equal(recovered.result, 'Resultado público\nAUTOPILOT_DONE', 'resultado preservado');
     assert.equal(recovered.resume?.resumePhase, 'verification', 'checkpoint por fase persistido');
     assert.equal(recovered.resume?.pauseCode, 'service_restart');
-    assert.deepEqual(s.adapter.interrupted, ['ses_antiga']);
+    assert.deepEqual(s.adapter.interrupted, [], 'envio confirmado não é interrompido antes da reconciliação');
     await new Promise(resolve => setImmediate(resolve));
     scheduler.resumeQueue();
     await scheduler.resumeTask(id);
-    await waitFor('revisão repetida', () => store.get(id).status === 'completed');
+    await waitFor('revisão repetida', () => ['completed', 'paused', 'failed'].includes(store.get(id).status));
     const done = store.get(id);
-    assert.notEqual(done.verifier?.sessionId, 'ses_antiga', 'nova sessão de revisão');
-    assert.equal(done.verifier?.rounds, 2, 'orçamento de rodadas preservado e incrementado');
+    assert.equal(done.status, 'completed', `pausa: ${done.reason}; revisor: ${done.verifier?.reason}`);
+    assert.equal(done.verifier?.sessionId, 'ses_antiga', 'sessão original reconciliada');
+    assert.equal(done.verifier?.rounds, 1, 'nenhuma rodada nova foi enviada');
     assert.equal(done.verifier?.verdict, 'approved');
     assert.equal(done.result, 'Resultado público\nAUTOPILOT_DONE');
     assert.deepEqual(s.adapter.continued, [], 'executor não recebeu nenhum ciclo');
-    assert.equal(s.adapter.created.length, 1, 'somente a sessão de revisão foi criada');
-    assert.equal(s.adapter.created[0].supervisionRole, 'verifier');
-    assert.ok(s.adapter.readOnly.has(s.adapter.created[0].sessionId!));
+    assert.equal(s.adapter.created.length, 0, 'reconciliação não cria uma sessão substituta');
+    assert.equal(s.adapter.prompts.size, 0, 'reconciliação não reenvia prompt');
   } finally {
     await scheduler.shutdown();
     store.close();
   }
+});
+
+test('falha de consulta após envio confirmado retoma a sessão existente sem duplicar prompt', async t => {
+  const s = await verifying(t);
+  s.adapter.onPoll = async task => {
+    if (task.supervisionRole === 'verifier') throw Object.assign(new Error('timeout sintético'), { code: 'ETIMEDOUT' });
+  };
+  await s.scheduler.tick();
+  await waitFor('pausa de transporte', () => s.task().status === 'paused');
+  const paused = s.task();
+  const sessionId = paused.verifier!.sessionId;
+  assert.equal(paused.verifier?.dispatch, 'sent');
+  assert.deepEqual(s.adapter.interrupted, [], 'não interrompe o único despacho que pode ter resposta');
+  assert.equal(s.adapter.prompts.size, 1);
+  const verifierSessionsCreated = s.adapter.created.filter(item => item.supervisionRole === "verifier").length;
+  s.adapter.onPoll = undefined;
+  await phase(s, paused.id, 'verify_only');
+  await waitFor('veredito reconciliado', () => s.task().status === 'completed');
+  assert.equal(s.task().verifier?.sessionId, sessionId);
+  assert.equal(s.adapter.prompts.size, 1, 'nenhum envio duplicado');
+  assert.equal(s.adapter.created.filter(item => item.supervisionRole === "verifier").length, verifierSessionsCreated,
+    'nenhuma sessão substituta');
+  assert.equal(s.adapter.continued.length, 0, 'executor não é chamado');
+});
+
+test('25 páginas reais em 12+12+1 permanecem na mesma sessão e aprovam com citação entregue', async t => {
+  const s = await verifying(t);
+  const task = s.task();
+  const result = `${"x".repeat(16_000 * 26)}\nAUTOPILOT_DONE`;
+  const revision = runtimeRevision(task.workspace, task.runtimePolicy).hash;
+  const bundle = { objective: task.objective, instructions: "", result, validationCommand: "", validationOutput: "",
+    diffs: [{ file: "a.ts", patch: "+feito" }], diffsTruncated: false, revision };
+  const base = verifierEvidence(bundle);
+  assert.ok(base.available.length >= 25, "fixture gera pelo menos 25 IDs elegíveis reais");
+  const requested = base.available.slice(0, 25).map(page => page.id);
+  const resultPage = base.pages.find(page => page.path === "resultado-execucao.txt")!;
+  const finalReply = JSON.stringify({ approved: true, justification: "Conferido", gaps: [],
+    references: [{ path: resultPage.path, quote: "x".repeat(80), pageId: "RESULT_PAGE_ID" }] });
+  s.adapter.verifierReply = reviewer => reviewer.verifier?.rounds === 1
+    ? { latestResult: JSON.stringify({ version: 2, needsPages: requested }) }
+    : { latestResult: finalReply };
+  s.adapter.snapshot = { ...finished(), result };
+  await s.scheduler.tick();
+  await waitFor("aprovação das páginas fracionadas", () => ["completed", "paused", "failed"].includes(s.task().status));
+  assert.equal(s.task().status, "completed", `motivo: ${s.task().reason}; veredito: ${s.task().verifier?.reason}`);
+  const reviewCalls = s.adapter.sent.filter(item => item.sessionId === s.task().verifier?.sessionId);
+  assert.equal(reviewCalls.length, 4, "um pedido inicial e três lotes");
+  assert.equal(new Set(reviewCalls.map(item => item.sessionId)).size, 1);
+  assert.equal(new Set(reviewCalls.map(item => item.promptId)).size, 4);
+  assert.deepEqual(reviewCalls.slice(1).map(item => (item.text.match(/^--- /gm) ?? []).length), [15, 15, 4],
+    "cada prompt carrega 3 páginas-base mais o lote 12+12+1");
+  assert.equal(s.adapter.created.filter(item => item.supervisionRole === "verifier").length, 1);
+  assert.equal(s.task().verifier?.verdict, "approved");
+  assert.equal(s.task().verifierPageQueue?.length, 0);
 });
 
 test('restart validating autonomia total: recuperavel, fila livre', async t => {
@@ -988,13 +1063,14 @@ test('R14: mudança de código durante a revisão descarta o voto e bloqueia rev
 test('R16: workspace ilegível é diagnóstico distinto e não cria sessão', async t => {
   const s = await pausaInvalida(t);
   const id = s.task().id;
+  const created = s.adapter.created.length;
   await rm(join(s.root, 'proj'), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   const p = await plan(s, id);
   assert.equal(p.workspaceChecked, true);
   assert.ok(p.workspaceError, 'erro de leitura explícito');
   assert.equal(p.workspaceChanged, null, 'leitura falhando não confirma mudança');
   await assert.rejects(phase(s, id, 'verify_only'), { status: 409 });
-  assert.equal(s.adapter.created.length, 4, 'nenhuma sessão nova criada pela tentativa');
+  assert.equal(s.adapter.created.length, created, 'nenhuma sessão nova criada pela tentativa');
 });
 
 test('R19: revisão independente não consome ciclos do executor', async t => {

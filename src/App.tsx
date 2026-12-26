@@ -6,9 +6,13 @@ import {
   ListTodo, LoaderCircle, MessageSquare, Pause, Play, Plus, Radio, RefreshCw, Search, Settings2, ShieldAlert, ShieldCheck,
   Square, Terminal, User, Wallet, X, Zap,
 } from "lucide-react";
-import type { AgentOption, AuditEvent, DiffView, ModelOption, OpenCodeOptions, PermissionView, SessionMessageView, Snapshot, Task, TaskLimits, TaskSessionDetail, TaskStatus } from "../shared/types";
+import type { AgentOption, AuditEvent, DiffView, ModelOption, OpenCodeOptions, PermissionView, RuntimePolicy, SessionMessageView, Snapshot, Task, TaskLimits, TaskSessionDetail, TaskStatus } from "../shared/types";
 import { SESSION_EXPORT_MAX_BYTES, SESSION_EXPORT_SIZE_ERROR, type ParsedSessionExport } from "../shared/session-export";
 import { Commands, StageOptions, Supervised } from "./Supervised";
+import {
+  ComparisonsView, ReviewButton, RuntimePolicyFields, RuntimePolicySummary, RuntimePreviewSummary,
+  omitRuntimeFileNames, runtimeFilesOnly, type RuntimeFile,
+} from "./runtime-policy-ui";
 import { stagedPayload } from "./staged";
 import "./supervised.css";
 import { verifierSummary } from "../shared/types";
@@ -601,7 +605,7 @@ const tabs: { id: TabId; label: string; icon: typeof FileText }[] = [
 ];
 
 type ResumePhaseName = "execution" | "validation" | "verification" | "repair" | "confirmation" | "next_instructions" | "reconciliation";
-type ResumePlanActionName = "continue" | "verify_only" | "validate_only" | "configure_validation" | "new_session";
+type ResumePlanActionName = "continue" | "verify_only" | "validate_only" | "configure_validation" | "new_session" | "check_state";
 type ResumePhasePostAction = Exclude<ResumePlanActionName, "configure_validation">;
 interface ResumePlanAction { action: ResumePlanActionName; available: boolean; reason?: string }
 interface ResumePlan {
@@ -612,6 +616,9 @@ interface ResumePlan {
   verifierConfigured: boolean; verifierVerdict?: "approved" | "rejected" | "invalid" | "error"; reviewRounds: number;
   recommendation: "continue" | "verify_only" | "validate_only" | "configure_validation" | "new_session" | "repair" | "reconcile" | "none";
   reasons: string[]; actions: ResumePlanAction[];
+  // Ciclo de revalidação (opcionais: prévias de backend anterior não os trazem).
+  historyAvailable?: boolean; divergedDuring?: boolean; divergedAfter?: boolean;
+  deltaDuring?: string | null; deltaAfter?: string | null; recurred?: boolean; comparisons?: string[];
 }
 const resumePhaseLabels: Record<ResumePhaseName, string> = {
   execution: "execução", validation: "validação", verification: "verificação", repair: "reparo",
@@ -647,6 +654,11 @@ function Diff({ diff }: { diff: DiffView }) {
     <pre>{diff.patch ? lines.map((line, index) => <span key={index} className={tone(line)}>{line}{"\n"}</span>) : "O OpenCode não enviou o conteúdo desta alteração."}</pre>{allLines.length > lines.length && <p className="form-hint">Diff truncado na exibição: mostrando {lines.length} de {allLines.length} linhas.</p>}</article>;
 }
 
+interface RuntimePreview {
+  policy: RuntimePolicy | null; changed: boolean;
+  attempt: number; generation: number; paths: RuntimeFile[]; critical: RuntimeFile[];
+}
+
 function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: () => void; busy: boolean; onAction: (path: string) => Promise<string> }) {
   const [tab, setTab] = useState<TabId>("result");
   const [error, setError] = useState("");
@@ -664,8 +676,13 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
   const [resumePlanLoading, setResumePlanLoading] = useState(false);
   const [resumePlanError, setResumePlanError] = useState("");
   const [resumeBusy, setResumeBusy] = useState(false);
+  const [divergenceExpanded, setDivergenceExpanded] = useState(false);
   const [validationDialogOpen, setValidationDialogOpen] = useState(false);
   const [validationCommand, setValidationCommand] = useState("");
+  const [runtimeDialogOpen, setRuntimeDialogOpen] = useState(false);
+  const [runtimePaths, setRuntimePaths] = useState<RuntimeFile[]>([]);
+  const [runtimeCritical, setRuntimeCritical] = useState<RuntimeFile[]>([]);
+  const [runtimePreview, setRuntimePreview] = useState<RuntimePreview>();
   const [newSessionDialogOpen, setNewSessionDialogOpen] = useState(false);
   const [resumeDialogError, setResumeDialogError] = useState("");
   const resumeInFlight = useRef(false);
@@ -675,7 +692,8 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
   const [replyError, setReplyError] = useState<{ id: string; message: string }>();
   const [refreshKey, setRefreshKey] = useState(0);
   const { session, updatedAt, error: sessionError } = useSession(task, refreshKey);
-  const label = useId(), ids = useId(), validationLabel = useId(), newSessionLabel = useId();  const tabButtons = useRef<Record<string, HTMLButtonElement | null>>({});
+  const label = useId(), ids = useId(), validationLabel = useId(), runtimeLabel = useId(), newSessionLabel = useId();
+  const tabButtons = useRef<Record<string, HTMLButtonElement | null>>({});
   const refresh = () => setRefreshKey(key => key + 1);
   const pending = (session?.permissions ?? []).filter(request => !handled[request.id]);
   const counts: Record<TabId, number> = { result: 0, chat: session?.messages.length ?? 0, changes: session?.diffs.length ?? 0, permissions: pending.length };
@@ -687,6 +705,8 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
   const hasResumeSession = Boolean(task.sessionId && task.dispatch === "sent");
   const planAction = (action: ResumePlanActionName) => resumePlanForTask?.actions.find(item => item.action === action);
   const continueAction = planAction("continue");
+  const divergence = resumePlanForTask && (resumePlanForTask.divergedDuring || resumePlanForTask.divergedAfter || resumePlanForTask.recurred) ? resumePlanForTask : undefined;
+  const divergenceDetails = divergence ? [divergence.divergedDuring && divergence.deltaDuring, divergence.deltaAfter].filter((line): line is string => Boolean(line)).map(omitRuntimeFileNames) : [];
   const lastResumeReason = resumePlanForTask?.reasons.at(-1) ?? "";
   async function refreshResumePlan(signal?: AbortSignal) {
     if (!canResumeByPhase) return undefined;
@@ -704,9 +724,10 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
     }
   }
   useEffect(() => {
+    setDivergenceExpanded(false);
     if (!canResumeByPhase) {
       setResumePlan(undefined); setResumePlanError(""); setResumePlanLoading(false);
-      setValidationDialogOpen(false); setNewSessionDialogOpen(false);
+      setValidationDialogOpen(false); setRuntimeDialogOpen(false); setRuntimePreview(undefined); setNewSessionDialogOpen(false);
       return;
     }
     const controller = new AbortController();
@@ -714,7 +735,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
     return () => controller.abort();
     // Carrega ao abrir o detalhe (e quando a tarefa entra em pausa); trocar de aba não recarrega.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [task.id, canResumeByPhase]);
+  }, [task.id, task.generation, canResumeByPhase]);
   function openValidationDialog() {
     if (resumeBusy) return;
     setValidationCommand(task.validationCommand ?? "");
@@ -748,6 +769,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
         verify_only: "Verificação solicitada novamente, sem repetir a execução.",
         validate_only: "Validação solicitada novamente, sem repetir a execução.",
         new_session: "Nova sessão solicitada: uma nova tentativa começa do zero.",
+        check_state: "Estado conferido: nenhuma validação foi executada e a sessão não foi tocada.",
       }[action]);
       refresh();
       await refreshResumePlan();
@@ -772,6 +794,65 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
       setNotice("Comando de validação salvo. A prévia de retomada foi recalculada.");
       await refreshResumePlan();
     } catch (e) {
+      setResumeDialogError((e as Error).message);
+      await refreshResumePlan();
+    } finally {
+      resumeInFlight.current = false;
+      setResumeBusy(false);
+    }
+  }
+  function openRuntimeDialog() {
+    if (resumeBusy || !resumePlanForTask) return;
+    setRuntimePaths(runtimeFilesOnly(task.runtimePolicy?.paths));
+    setRuntimeCritical(runtimeFilesOnly(task.runtimePolicy?.critical));
+    setRuntimePreview(undefined);
+    setResumeDialogError("");
+    setRuntimeDialogOpen(true);
+  }
+  async function previewRuntime(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const plan = resumePlanForTask;
+    if (!plan || resumeInFlight.current || resumeBusy || busy) return;
+    const paths = [...runtimePaths];
+    const critical = [...runtimeCritical];
+    if (!paths.length && critical.length) {
+      setResumeDialogError("Selecione ao menos um arquivo volátil ou deixe as duas listas vazias para desativar o perfil.");
+      return;
+    }
+    resumeInFlight.current = true;
+    setResumeBusy(true); setResumeDialogError(""); setError(""); setNotice("");
+    try {
+      const result = await post<{ policy: RuntimePolicy | null; changed: boolean }>(
+        `/api/tasks/${encodeURIComponent(task.id)}/runtime-policy`,
+        { attempt: plan.attempt, generation: plan.generation, paths, critical, confirm: false });
+      setRuntimePreview({ ...result, attempt: plan.attempt, generation: plan.generation, paths, critical });
+    } catch (e) {
+      setRuntimePreview(undefined);
+      setResumeDialogError((e as Error).message);
+      await refreshResumePlan();
+    } finally {
+      resumeInFlight.current = false;
+      setResumeBusy(false);
+    }
+  }
+  async function applyRuntime() {
+    const preview = runtimePreview;
+    if (!preview?.changed || resumeInFlight.current || resumeBusy || busy) return;
+    resumeInFlight.current = true;
+    setResumeBusy(true); setResumeDialogError(""); setError(""); setNotice("");
+    try {
+      const result = await post<{ policy: RuntimePolicy | null; changed: boolean }>(
+        `/api/tasks/${encodeURIComponent(task.id)}/runtime-policy`,
+        { attempt: preview.attempt, generation: preview.generation, paths: preview.paths, critical: preview.critical, confirm: true });
+      setRuntimeDialogOpen(false);
+      setRuntimePreview(undefined);
+      setNotice(result.policy
+        ? "Arquivos de execução aplicados. A prova de validação anterior foi invalidada: valide novamente antes da revisão."
+        : "Perfil de arquivos de execução desativado. A prova de validação anterior foi invalidada: valide novamente antes da revisão.");
+      refresh();
+      await refreshResumePlan();
+    } catch (e) {
+      setRuntimePreview(undefined);
       setResumeDialogError((e as Error).message);
       await refreshResumePlan();
     } finally {
@@ -877,7 +958,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
   const empty = task.mode === "demo"
     ? { chat: "No modo demo não há conversa: a tarefa é simulada e nenhuma IA é chamada.", changes: "No modo demo nenhum arquivo é alterado." }
     : { chat: task.status === "pending" ? "A conversa aparece quando a sessão começar." : "O OpenCode ainda não registrou mensagens nesta sessão.", changes: task.status === "pending" ? "As alterações aparecem quando o agente editar arquivos." : "O OpenCode ainda não registrou alterações de arquivos nesta sessão." };
-  return <Dialog onClose={onClose} busy={busy || savingLimits || savingSelection || instructionBusy || !!replying || resumeBusy || validationDialogOpen || newSessionDialogOpen} label={label} className="detail-modal"><div className="modal-heading"><div><div className="heading-meta"><Badge status={task.status} /><span className={`session-tag ${task.mode}`}>{task.mode === "demo" ? "Simulação" : "Sessão real"}</span></div><h2 id={label}>{task.title}</h2><p className="break">{task.workspace}</p></div><button className="icon-button" aria-label="Fechar" disabled={busy || savingLimits || savingSelection || instructionBusy || !!replying || resumeBusy || validationDialogOpen || newSessionDialogOpen} onClick={onClose}><X size={20} /></button></div>
+  return <Dialog onClose={onClose} busy={busy || savingLimits || savingSelection || instructionBusy || !!replying || resumeBusy || validationDialogOpen || runtimeDialogOpen || newSessionDialogOpen} label={label} className="detail-modal"><div className="modal-heading"><div><div className="heading-meta"><Badge status={task.status} /><span className={`session-tag ${task.mode}`}>{task.mode === "demo" ? "Simulação" : "Sessão real"}</span></div><h2 id={label}>{task.title}</h2><p className="break">{task.workspace}</p></div><button className="icon-button" aria-label="Fechar" disabled={busy || savingLimits || savingSelection || instructionBusy || !!replying || resumeBusy || validationDialogOpen || runtimeDialogOpen || newSessionDialogOpen} onClick={onClose}><X size={20} /></button></div>
     {pending.length > 0 && tab !== "permissions" && <div className="detail-alert" role="alert"><ShieldAlert size={18} /><div><strong>A sessão aguarda {pending.length === 1 ? "uma autorização" : `${pending.length} autorizações`}.</strong><span>{task.autonomy === "supervised" ? "Decida cada pedido para o agente continuar." : "Autonomia total: será aprovado automaticamente no próximo ciclo."}</span></div><button className="button secondary" onClick={() => setTab("permissions")}>Revisar</button></div>}
     <div className="tabs" role="tablist" aria-label="Detalhes da tarefa">{tabs.map((item, index) => <button key={item.id} ref={element => { tabButtons.current[item.id] = element; }} role="tab" type="button" id={`${ids}-tab-${item.id}`} className="tab" aria-selected={tab === item.id} aria-controls={`${ids}-panel-${item.id}`} tabIndex={tab === item.id ? 0 : -1} onClick={() => setTab(item.id)} onKeyDown={event => tabKeys(event, index)}>
       <item.icon size={14} />{item.label}{counts[item.id] > 0 && <b className={`tab-count ${item.id === "permissions" ? "alert" : ""}`}>{counts[item.id]}</b>}</button>)}
@@ -951,7 +1032,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
           <div className="permission-actions"><button className="button primary" disabled={!!replying} onClick={() => void reply(request, "once")}>{replying === request.id ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}{replying === request.id ? "Enviando…" : "Aprovar uma vez"}</button><button className="button danger" disabled={!!replying} onClick={() => void reply(request, "reject")}><X size={14} />Rejeitar</button></div></li>)}</ul></>
         : <PanelState icon={<ShieldCheck size={26} />} title="Nenhuma autorização pendente." text={task.mode === "demo" ? "No modo demo nenhuma permissão é solicitada: a tarefa é simulada." : "Quando o agente pedir permissão para executar uma ação, o pedido aparece aqui e no próprio OpenCode."} />}
     </> : <SessionState error={sessionError} retry={refresh} />)}</div>
-    {canResumeByPhase && <section className={`notice ${resumePlanForTask?.checkpointStale || resumePlanForTask?.workspaceChanged || resumePlanForTask?.workspaceError ? "error" : ""}`} aria-label="Retomada por fase" aria-busy={resumePlanLoading || resumeBusy || undefined} style={{ alignItems: "flex-start", flexWrap: "wrap" }}>
+    {canResumeByPhase && <section className={`notice ${resumePlanForTask?.checkpointStale || resumePlanForTask?.workspaceChanged || resumePlanForTask?.workspaceError || divergence ? "error" : ""}`} aria-label="Retomada por fase" aria-busy={resumePlanLoading || resumeBusy || undefined} style={{ alignItems: "flex-start", flexWrap: "wrap" }}>
       <div style={{ flex: "1 1 280px", minWidth: 0 }}>
         <strong>Retomada por fase</strong>
         {resumePlanForTask ? <>
@@ -960,21 +1041,33 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
           {resumePlanForTask.checkpointStale && <div><strong>Atenção:</strong> o checkpoint está desatualizado. Confira a recomendação da prévia antes de continuar.</div>}
           {resumePlanForTask.workspaceChanged && <div><strong>Atenção:</strong> o projeto mudou desde as provas registradas: as provas de revisão estão obsoletas e a recomendação é revalidar/reconciliar antes de concluir.</div>}
           {resumePlanForTask.workspaceError && <div>Não foi possível conferir o projeto agora: {resumePlanForTask.workspaceError}</div>}
+          <RuntimePolicySummary policy={task.runtimePolicy} />
+          <ComparisonsView comparisons={resumePlanForTask.comparisons} />
+          {divergence && <div>
+            {divergence.divergedDuring && <div>O projeto mudou durante a validação.</div>}
+            {divergence.divergedAfter && <div>O projeto mudou após a validação.</div>}
+            {divergence.recurred && <div>Duas coletas bem-sucedidas com a mesma divergência; a repetição deixou de ser a ação principal.</div>}
+            {!divergence.historyAvailable && <div>Histórico de arquivos indisponível nesta versão.</div>}
+            <button type="button" className="button secondary" aria-expanded={divergenceExpanded} onClick={() => setDivergenceExpanded(expanded => !expanded)}>Ver arquivos alterados</button>
+            {divergenceExpanded && <pre style={{ fontFamily: "monospace", whiteSpace: "pre-wrap", wordBreak: "break-word", margin: "8px 0 0" }}>{divergenceDetails.length ? divergenceDetails.map((line, index) => <span key={index}>{line}{"\n"}</span>) : "Sem detalhes de arquivos disponíveis."}</pre>}
+          </div>}
         </> : <div>{resumePlanLoading ? "Carregando a prévia de retomada…" : resumePlanError ? `Não foi possível carregar a prévia de retomada: ${resumePlanError}` : "A prévia de retomada ainda não foi carregada."}</div>}
         {hasResumeSession && <div>Retome a mesma sessão com os limites salvos, ou aplique o perfil de mais 8h e 100 ciclos. O consumo é preservado.</div>}
       </div>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "flex-end" }}>
         {resumePlanForTask ? <>
           {(resumePlanForTask.recommendation === "continue" || resumePlanForTask.recommendation === "repair") && renderPlanAction("continue", "Continuar de onde parou", true)}
-          {resumePlanForTask.recommendation === "verify_only" && renderPlanAction("verify_only", "Repetir somente a verificação", true)}
+          {resumePlanForTask.recommendation === "verify_only" && <ReviewButton primary action={planAction("verify_only")} busy={resumeDisabled} onClick={() => void runResumePhase("verify_only")} />}
           {resumePlanForTask.recommendation === "validate_only" && renderPlanAction("validate_only", "Repetir somente a validação", true)}
           {resumePlanForTask.recommendation === "configure_validation" && renderPlanAction("configure_validation", "Configurar validação", true)}
           {resumePlanForTask.recommendation === "new_session" && renderPlanAction("new_session", "Iniciar nova sessão", true)}
           {(resumePlanForTask.recommendation === "reconcile" || resumePlanForTask.recommendation === "none") && <button type="button" className="button secondary" disabled title={continueAction?.reason || lastResumeReason || "Continuar não está disponível nesta prévia."}>Continuar de onde parou</button>}
         </> : <button type="button" className="button primary" disabled title={resumePlanLoading ? "Carregando a prévia de retomada…" : resumePlanError || "Prévia de retomada ainda não carregada."}><Play size={14} />Continuar de onde parou</button>}
-        {resumePlanForTask?.recommendation !== "verify_only" && renderPlanAction("verify_only", "Repetir somente a verificação")}
+        {renderPlanAction("check_state", "Conferir estado")}
+        {resumePlanForTask?.recommendation !== "verify_only" && <ReviewButton primary={false} action={planAction("verify_only")} busy={resumeDisabled} onClick={() => void runResumePhase("verify_only")} />}
         {resumePlanForTask?.recommendation !== "validate_only" && renderPlanAction("validate_only", "Repetir somente a validação")}
         {resumePlanForTask?.recommendation !== "configure_validation" && renderPlanAction("configure_validation", "Configurar validação")}
+        <button type="button" className="button secondary" disabled={resumeDisabled || !resumePlanForTask} title={!resumePlanForTask ? "Carregue a prévia de retomada para configurar os arquivos de execução." : "Seleciona somente os arquivos de execução permitidos nesta tarefa pausada."} onClick={openRuntimeDialog}>Arquivos de execução</button>
         {resumePlanForTask?.recommendation !== "new_session" && renderPlanAction("new_session", "Iniciar nova sessão")}
         {hasResumeSession && <button type="button" className="button secondary" disabled={resumeDisabled || Boolean(resumePlanForTask && !continueAction?.available)} title={resumePlanForTask && !continueAction?.available ? continueAction?.reason || lastResumeReason || "Retomar sessão indisponível nesta prévia." : "Retoma a mesma sessão pelo fluxo anterior, com os limites salvos."} onClick={() => void run(`/api/tasks/${task.id}/resume`)}><Play size={14} />Retomar sessão</button>}
         <button type="button" className="button secondary" disabled={resumeDisabled || !hasResumeSession} title={!hasResumeSession ? "Sem sessão enviada para retomar por 8h." : "Aplica o perfil de mais 8h e 100 ciclos, preservando o consumo."} onClick={() => void run(`/api/tasks/${task.id}/resume-long`)}>Retomar por 8h</button>
@@ -990,6 +1083,15 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
         <p className="form-hint">Alterar o comando invalida as provas de validação antigas: elas não serão reaproveitadas para concluir a tarefa. Esta mudança exige autorização explícita do operador — ao salvar, você autoriza o novo comando e a prévia de retomada será recalculada.</p>
         {resumeDialogError && <div className="notice error" role="alert">{resumeDialogError}</div>}
         <div className="modal-footer"><button type="button" className="button secondary" disabled={resumeBusy} onClick={() => setValidationDialogOpen(false)}>Voltar</button><button className="button primary" disabled={resumeBusy || !validationCommand.trim()}>{resumeBusy ? <LoaderCircle size={16} className="spin" /> : <Check size={16} />}{resumeBusy ? "Salvando…" : "Salvar validação"}</button></div>
+      </form>
+    </Dialog>}
+    {runtimeDialogOpen && <Dialog onClose={() => { if (!resumeBusy) setRuntimeDialogOpen(false); }} busy={resumeBusy} label={runtimeLabel}>
+      <div className="modal-heading"><div><span className="eyebrow">SOMENTE MODO CLÁSSICO</span><h2 id={runtimeLabel}>Arquivos de execução</h2><p className="break">Projeto: {task.workspace}</p><RuntimePolicySummary policy={task.runtimePolicy} /></div><button type="button" className="icon-button" aria-label="Fechar" disabled={resumeBusy} onClick={() => setRuntimeDialogOpen(false)}><X size={20} /></button></div>
+      <form onSubmit={previewRuntime}>
+        <RuntimePolicyFields paths={runtimePaths} critical={runtimeCritical} disabled={resumeBusy} onChange={(paths, critical) => { setRuntimePaths(paths); setRuntimeCritical(critical); setRuntimePreview(undefined); setResumeDialogError(""); }} />
+        {runtimePreview && <RuntimePreviewSummary policy={runtimePreview.policy} changed={runtimePreview.changed} />}
+        {resumeDialogError && <div className="notice error" role="alert">{resumeDialogError}</div>}
+        <div className="modal-footer"><button type="button" className="button secondary" disabled={resumeBusy} onClick={() => setRuntimeDialogOpen(false)}>Voltar</button><button className="button secondary" disabled={resumeBusy || !resumePlanForTask}>{resumeBusy ? <LoaderCircle size={16} className="spin" /> : <Check size={16} />}{resumeBusy ? "Conferindo…" : "Conferir prévia"}</button><button type="button" className="button primary" disabled={resumeBusy || !runtimePreview?.changed} onClick={() => void applyRuntime()}>{resumeBusy ? <LoaderCircle size={16} className="spin" /> : <Check size={16} />}{resumeBusy ? "Aplicando…" : "Aplicar arquivos de execução"}</button></div>
       </form>
     </Dialog>}
     {newSessionDialogOpen && <Dialog onClose={() => { if (!resumeBusy) setNewSessionDialogOpen(false); }} busy={resumeBusy} label={newSessionLabel}>

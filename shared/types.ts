@@ -1,6 +1,8 @@
 export type TaskStatus = "pending" | "running" | "validating" | "verifying" | "completed" | "paused" | "failed" | "cancelled";
 
 export interface VerifierState {
+  manual?: boolean;
+  references?: { path: string; pageId?: string }[];
   evidence?: { revision: string; pending: number; waived: number; exclusions: { path: string; source: "config" }[] };
   sessionId: string;
   promptId: string;
@@ -80,6 +82,36 @@ export interface ResumeCheckpoint {
 }
 
 
+/** Resumo sanitizado do que mudou entre dois inventários. */
+export interface ValidationDeltaSummary {
+  protectedCount?: number;
+  modified: string[]; added: string[]; removed: string[]; // máx. 10 por categoria, caminhos com redact()
+  omitted: number; // quantos nomes ficaram fora do limite
+  readError?: string; // fase em que a leitura falhou ("antes"/"depois")
+}
+/** Uma execução autorizada de validação, com medição antes/depois. */
+export interface ValidationExecution {
+  binding?: string;
+  runtimeAB?: string[];
+  observationsB?: Record<string, string>;
+  dispatchComparison?: string;
+  reviewComparison?: string;
+  readFailure?: string;
+  version: 1; id: string; attempt: number; generation: number;
+  startedAt: number; finishedAt?: number;
+  command: string; commandHash: string; deliveryHash: string;
+  policy: string; // "workspace-revision/v2"
+  exitCode: number | null; interrupted: boolean;
+  hashA?: string; hashB?: string;
+  deltaAB?: ValidationDeltaSummary;
+  divergedDuring: boolean; // A→B divergiu
+}
+export interface RevalidationRecurrence {
+  key: string; count: number; decided: boolean; decidedAt?: number;
+  checkedAt?: number; revalidationAllowed?: boolean; reattemptUsed?: boolean;
+  lastPaths?: string[];
+}
+
 export interface TaskInstruction {
   id: string;
   text: string;
@@ -92,7 +124,19 @@ export interface TaskInstruction {
   validationOutput?: string;
 }
 
+export const MUSE_RUNTIME_FILES = ["cookies-muse.txt", "metrics_history.jsonl"] as const;
+
+export interface RuntimePolicy {
+  /** Unknown persisted versions stay readable but cannot authorize tolerance. */
+  version: number;
+  profile: "muse-gateway";
+  root: string;
+  paths: string[];
+  critical: string[];
+}
+
 export interface Task {
+  runtimePolicy?: RuntimePolicy | null;
   evidenceExclusions?: string[];
   maxEvidenceCollections?: number;
   maxInvalidReviews?: number;
@@ -185,6 +229,10 @@ export interface Task {
   generation?: number;
   /** Phase-aware checkpoint of where a paused task stopped (version 1). */
   resume?: ResumeCheckpoint | null;
+  /** Última execução de validação medida (A antes, B depois do comando). */
+  lastValidation?: ValidationExecution;
+  /** Recorrência de divergência idêntica entre validações bem-sucedidas. */
+  revalidation?: RevalidationRecurrence;
 }
 
 export interface AuditEvent {

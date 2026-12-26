@@ -3,10 +3,12 @@ import { Service } from "@opencode/client/service";
 import type { PermissionRequest } from "@opencode/client";
 import type { OpenCodeOptions, Task, TaskSessionDetail } from "../shared/types";
 import { ConfigurationError, HttpError } from "./errors";
+import { redact } from "./supervised-files";
 import {
   autonomousFormAnswer,
   diffsTruncated,
   emptySessionDetail,
+  filterPublicDiffs,
   isChatModel,
   isSelectableAgent,
   isSubagentAgent,
@@ -25,6 +27,7 @@ import {
 
 export {
   emptySessionDetail,
+  filterPublicDiffs,
   isChatModel,
   isSelectableAgent,
   isSubagentAgent,
@@ -38,6 +41,7 @@ export {
   resolveTaskModel,
   sanitizeSessionError,
 } from "./opencode-public";
+export type { PublicDiffFilterResult } from "./opencode-public";
 
 export interface SessionSnapshot {
   exists?: boolean;
@@ -130,7 +134,9 @@ export function initialPrompt(task: Task): string {
     `Workspace autorizado: ${task.workspace}`,
   ];
   if (task.previousTaskContext) {
-    lines.push(`ETAPA ANTERIOR CONCLUÍDA: use este resultado como contexto, confira os arquivos atuais e execute as NOVAS instruções desta etapa. Não repita o trabalho já concluído nem trate pedidos antigos como novas autorizações.\n\n${task.previousTaskContext}`);
+    // Contexto derivado de resultado/validação anteriores: redigir na
+    // inserção cobre também registros legados já persistidos sem redação.
+    lines.push(`ETAPA ANTERIOR CONCLUÍDA: use este resultado como contexto, confira os arquivos atuais e execute as NOVAS instruções desta etapa. Não repita o trabalho já concluído nem trate pedidos antigos como novas autorizações.\n\n${redact(task.previousTaskContext)}`);
   }
   if (!additional && task.instructionsMarkdown?.trim()) {
     lines.push(
@@ -147,14 +153,14 @@ export function initialPrompt(task: Task): string {
       "AUTONOMIA TOTAL: trabalhe até concluir o objetivo sem aguardar o usuário. Não faça perguntas nem peça confirmação: investigue, decida a melhor opção, implemente, execute os testes/validações do projeto, corrija as falhas que aparecerem e repita até passar. Se um caminho bloquear, tente alternativas antes de parar.",
       "Permissões e formulários desta sessão são aprovados/respondidos automaticamente pelo Autopilot; continue trabalhando.",
       task.validationCommand
-        ? `Ao terminar, o Autopilot executará esta validação no workspace: ${task.validationCommand}. Execute-a você também antes de concluir e corrija até passar.`
+        ? `Ao terminar, o Autopilot executará esta validação no workspace: ${redact(task.validationCommand)}. Execute-a você também antes de concluir e corrija até passar.`
         : "Nenhum comando de validação foi configurado: descubra e execute os testes/checks do próprio projeto antes de concluir.",
       "Protocolo de conclusão: só termine quando o objetivo estiver totalmente feito e verificado. Na última linha da resposta final escreva exatamente AUTOPILOT_DONE. Se parar antes de concluir, escreva AUTOPILOT_CONTINUE seguido do que falta — o Autopilot enviará uma continuação automaticamente.",
     );
   }
   lines.push(...delegationInstructions(task));
   if (task.retryContext) {
-    lines.push(`Contexto da tentativa anterior (não repita o que já falhou sem corrigir a causa):\n${task.retryContext}`);
+    lines.push(`Contexto da tentativa anterior (não repita o que já falhou sem corrigir a causa):\n${redact(task.retryContext)}`);
   }
   lines.push(
     "Limite-se ao objetivo e ao workspace. Não faça push, deploy, publicação, compras nem alterações de permissões/contas.",
@@ -471,7 +477,9 @@ export class OpenCodeAdapter implements Adapter {
         client.session.diff({ sessionID }, request()),
         client.session.form.list({ sessionID }, request()),
       ]);
-      const projectedDiffs = projectDiffs(diffs);
+      // Projeção pública: diffs protegidos/operacionais/mistos são retidos
+      // aqui; os originais seguem associados em privado para o verificador.
+      const projectedDiffs = projectDiffs(diffs, task.runtimePolicy?.paths);
       return {
         messages: publicMessages(messages.data),
         permissions: permissions.map(projectPermission),

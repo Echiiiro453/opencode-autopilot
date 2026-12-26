@@ -8,8 +8,40 @@ import { digest } from "./supervised-store";
 import { HttpError } from "./errors";
 
 const omitted = new Set([".git", ".autopilot", "node_modules", ".venv", "venv", "__pycache__", ".cache", "coverage", "dist", "build", ".next"]);
-export const sensitive = (path: string) =>
-  /(^|\/)(?:(?:\.env|credentials|secrets?)(?:\.[^/]*)?|[^/]*\.(?:pem|key|p12|pfx))(?:\/|$)/i.test(path.replaceAll("\\", "/"));
+/**
+ * Caminhos cujos nomes/conteúdo nunca devem ir para delta, relatório ou auditoria.
+ * Isto NÃO exclui o arquivo do inventário estrito nem do backup inicial:
+ * `revision()`/`backupProject()` continuam incluindo e copiando esses arquivos.
+ * Categorias novas (cookies/métricas/sessões) miram arquivos de dados/runtime;
+ * código-fonte como `src/session.ts` ou `src/metrics.ts` continua nomeável.
+ */
+export function sensitive(path: string): boolean {
+  const normalized = path.replaceAll("\\", "/").toLowerCase();
+  const segments = normalized.split("/").filter(Boolean);
+  if (!segments.length) return false;
+  const base = segments[segments.length - 1];
+  // Regras fortes preexistentes, em qualquer segmento/extensão.
+  // `.envrc` (direnv) carrega o mesmo risco de `.env`, inclusive em subpasta.
+  if (segments.some(s => /^\.env(?:\..+)?$/.test(s) || /^\.?envrc(?:\..+)?$/.test(s)
+    || /^(?:credentials|secrets?)(?:\..+)?$/.test(s)
+    || /\.(?:pem|key|p12|pfx|keystore|jks)$/.test(s))) return true;
+  if (/^(?:\.npmrc|\.netrc|login data|local state|web data)$/.test(base)) return true;
+  if (/^id_(?:rsa|dsa|ecdsa|ed25519)$/.test(base)) return true;
+  const token = /(?:^|[-_.])(?:cookies?|cookie[-_]?jar|cookiejar|credentials?|creds|secrets?|sessions?|sess(?:ão|ao|ões|oes)|metrics?|m[ée]tricas?|tokens?|passwords?|passwd|auth)(?:[-_.]|$)/;
+  // Nomes alternativos de credencial em arquivo de dados: `api-key.txt`,
+  // `private_key.json`, `access-key`, `client-secret.txt` etc., em qualquer
+  // diretório e caixa. Código-fonte com esse nome (ex.: `src/api-key.ts`,
+  // `server.py`) continua visível; o conteúdo dele passa por `redact()`.
+  const keyPhrase = /(?:^|[-_.])(?:api[-_]?keys?|private[-_]?keys?|secret[-_]?keys?|access[-_]?keys?|client[-_]?secrets?|service[-_]?accounts?|auth[-_]?tokens?|refresh[-_]?tokens?|id[-_]?tokens?)(?:[-_.]|$)/;
+  const dirToken = /(?:^|[-_.])(?:cookies?|cookie[-_]?jar|cookiejar|credentials?|creds|secrets?|sessions?|sess(?:ão|ao|ões|oes)|metrics?|m[ée]tricas?|tokens?|passwords?|passwd|api[-_]?keys|private[-_]?keys|secret[-_]?keys|access[-_]?keys)(?:[-_.]|$)/;
+  // Diretório de runtime/dados: tudo abaixo dele é privado.
+  if (segments.slice(0, -1).some(s => dirToken.test(s.replace(/^\./, "")))) return true;
+  const dot = base.lastIndexOf(".");
+  const ext = dot > 0 ? base.slice(dot + 1) : "";
+  const source = /^(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|c|cc|cpp|h|hpp|cs|rb|php|swift|kt|md|mdx|rst|adoc)$/.test(ext);
+  if (source) return /(?:^|[-_.])(?:credentials?|creds|secrets?|passwords?|passwd)(?:[-_.]|$)/.test(base);
+  return token.test(base.replace(/^\./, "")) || keyPhrase.test(base.replace(/^\./, ""));
+}
 export function relativePath(value: string): string {
   const path = value.replaceAll("\\", "/");
   if (!path || isAbsolute(path) || /[:\x00-\x1f]/.test(path) || path.split("/").some(p => !p || p === "." || p === ".." || /[. ]$/.test(p))) {
@@ -31,10 +63,10 @@ export function contained(root: string, path: string): string {
   return resolved;
 }
 export function* redactions(text: string) {
-  const pattern = /(Bearer\s+)[^\s"'<>]+|((?:api[_-]?key|token|password|secret|authorization)\s*["']?\s*[:=]\s*["']?(?:Bearer\s+)?)[^\s"',;]+|(\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b)|([A-Z]:\\Users\\|\/(?:home|Users)\/)[^\\/\s]+/gi;
+  const pattern = /(-----BEGIN [A-Z ]*PRIVATE KEY-----)[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|(Bearer\s+|--(?:api-key|private-key|access-key|token|password|secret)[ \t]+)[^\s"'<>]+|((?:api[_-]?key|private[_-]?key|secret[_-]?key|access[_-]?key|client[_-]?secret|auth[_-]?token|token|password|passwd|secret|authorization|session[_-]?(?:id|key|token))\s*["']?\s*[:=]\s*["']?(?:Bearer\s+)?)[^\s"',;]+|(\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b)|([A-Z]:\\Users\\|\/(?:home|Users)\/)[^\\/\s]+|(\b(?:set-cookie|cookies?)["']?[ \t]*[:=][ \t]*)[^\r\n]+/gi;
   for (const m of text.matchAll(pattern)) {
-    const [match, bearer, key, email, user] = m;
-    const prefix = bearer || key || user || "";
+    const [match, pem, bearer, key, email, user, cookie] = m;
+    const prefix = pem || bearer || key || user || cookie || "";
     yield { start: m.index + prefix.length, end: m.index + match.length,
       value: email ? "[EMAIL]" : user ? "[USER]" : "[REDACTED]" };
   }
@@ -53,7 +85,16 @@ export function excerpt(text: string, limit = 240) {
     .replace(/[<>]/g, "").replace(/\s+/g, " ").trim();
   return safe.length > limit ? safe.slice(0, limit) + "…" : safe;
 }
-export function revision(workspace: string): ProjectRevision {
+/**
+ * Callback opcional chamado ANTES de abrir/ler cada arquivo. Retornar uma
+ * entrada substitui a leitura do corpo por essa entrada (ex.: marcador de
+ * presença de runtime); retornar undefined mantém a leitura estrita.
+ * Recebe só caminho e metadados do lstat, nunca conteúdo.
+ */
+export type RevisionFileHook = (
+  path: string, metadata: { size: number; mtimeMs: number; nlink: number },
+) => ProjectRevision["files"][string] | undefined;
+export function revision(workspace: string, beforeRead?: RevisionFileHook): ProjectRevision {
   const files: ProjectRevision["files"] = Object.create(null);
   const buffer = Buffer.allocUnsafe(65_536);
   let bytes = 0, count = 0;
@@ -65,6 +106,13 @@ export function revision(workspace: string): ProjectRevision {
       if (entry.isDirectory()) walk(join(dir, entry.name), path + "/");
       else if (entry.isFile()) {
         const stat = lstatSync(join(dir, entry.name));
+        if (!stat.isFile()) throw new Error("Arquivo mudou de tipo durante o inventário.");
+        const hooked = beforeRead?.(path, { size: stat.size, mtimeMs: stat.mtimeMs, nlink: stat.nlink });
+        if (hooked) {
+          if (++count > 20_000) throw new Error("Inventário excede 256 MB/20.000 arquivos. Use uma cópia isolada menor.");
+          files[path] = hooked;
+          continue;
+        }
         bytes += stat.size;
         if (bytes > 256 * 1024 * 1024 || ++count > 20_000) throw new Error("Inventário excede 256 MB/20.000 arquivos. Use uma cópia isolada menor.");
         const hash = createHash("sha256");
@@ -137,7 +185,7 @@ export function commandSummary(command: string) {
   return excerpt(command.replace(/(\s(?:-e|-c|--eval|-command|-encodedcommand)\s+)[\s\S]+/i, "$1[conteúdo omitido]"), 2000);
 }
 export function caseSummary(cases?: TestCase[], truncated?: boolean) {
-  return [cases?.length ? cases.map(c => `- ${c.status}: ${excerpt(c.name)}`).join("\n") : "Casos indisponíveis",
+  return [cases?.length ? cases.map(c => `- ${c.status}: ${excerpt(c.name)}`).join("\n") : "O comando não forneceu casos individuais em formato reconhecido",
     ...(truncated ? ["Lista parcial; faltam casos."] : [])].join("\n");
 }
 export function consumptionLine(role: string, usage: ReturnType<typeof reportedUsage>, present: boolean) {

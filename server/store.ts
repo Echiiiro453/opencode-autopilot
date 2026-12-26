@@ -72,6 +72,8 @@ const taskRecordSchema = z.object({
   maxInvalidReviews: finite.optional(),
   maxTransportErrors: finite.optional(),
   verifier: z.object({
+    manual: z.boolean().optional(),
+    references: z.array(z.object({ path: z.string(), pageId: z.string().optional() })).optional(),
     evidence: z.object({ revision: z.string(), pending: finite, waived: finite,
       exclusions: z.array(z.object({ path: z.string(), source: z.literal("config") })) }).optional(),
     sessionId: z.string(), promptId: z.string(), dispatch: z.enum(["prepared", "sending", "sent", "done"]),
@@ -136,6 +138,30 @@ const taskRecordSchema = z.object({
     }).optional(),
     savedAt: finite,
   }).nullable().default(null),
+  runtimePolicy: z.object({
+    version: z.number().int().positive(), profile: z.literal("muse-gateway"), root: z.string(),
+    paths: z.array(z.string()), critical: z.array(z.string()),
+  }).nullable().optional(),
+  lastValidation: z.object({
+    binding: z.string().optional(), runtimeAB: z.array(z.string()).optional(),
+    observationsB: z.record(z.string(), z.string()).optional(),
+    dispatchComparison: z.string().optional(), reviewComparison: z.string().optional(), readFailure: z.string().optional(),
+    version: z.literal(1), id: z.string().min(1), attempt: finite, generation: finite,
+    startedAt: finite, finishedAt: finite.optional(),
+    command: z.string(), commandHash: z.string(), deliveryHash: z.string(),
+    policy: z.string(), exitCode: finite.nullable(), interrupted: z.boolean(),
+    hashA: z.string().optional(), hashB: z.string().optional(),
+    deltaAB: z.object({
+      modified: z.array(z.string()), added: z.array(z.string()), removed: z.array(z.string()),
+      omitted: finite, protectedCount: finite.optional(), readError: z.string().optional(),
+    }).optional(),
+    divergedDuring: z.boolean(),
+  }).nullable().optional(),
+  revalidation: z.object({
+    key: z.string(), count: finite, decided: z.boolean(), decidedAt: finite.optional(),
+    checkedAt: finite.optional(), revalidationAllowed: z.boolean().optional(),
+    reattemptUsed: z.boolean().optional(), lastPaths: z.array(z.string()).optional(),
+  }).nullable().optional(),
 });
 
 const MAX_STORED_EVENTS = 1_000;
@@ -165,6 +191,7 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS task_reports (task_id TEXT NOT NULL, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS task_reports_by_id ON task_reports(task_id);
+      CREATE TABLE IF NOT EXISTS validation_baselines (task_id TEXT NOT NULL, exec_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(task_id, exec_id));
     `);
   }
 
@@ -249,7 +276,7 @@ export class Store {
       verifierModel: input.verifierModel,
       evidenceExclusions: input.evidenceExclusions,
       retryContext: "", recoverable: false, spentTokens: 0, spentCostUsd: 0,
-      generation: 0, resume: null,
+      generation: 0, resume: null, runtimePolicy: null,
     };
     return this.transaction(() => {
       this.db.prepare("INSERT INTO tasks VALUES (?, ?)").run(task.id, JSON.stringify(task));
@@ -295,6 +322,30 @@ export class Store {
   reportEntries(id: string): ReportEntry[] {
     return this.db.prepare("SELECT data FROM task_reports WHERE task_id=? ORDER BY rowid").all(id)
       .map(row => JSON.parse(String(row.data)));
+  }
+
+  /** Índice B (inventário pós-validação) fora do projeto; retenção das 2 execuções mais recentes. */
+  saveValidationBaseline(taskId: string, execId: string, files: Record<string, { hash: string; size: number }>) {
+    this.db.prepare("INSERT OR REPLACE INTO validation_baselines VALUES (?, ?, ?)")
+      .run(taskId, execId, JSON.stringify(files));
+    this.db.prepare(`DELETE FROM validation_baselines WHERE task_id = ? AND rowid NOT IN
+      (SELECT rowid FROM validation_baselines WHERE task_id = ? ORDER BY rowid DESC LIMIT 2)`)
+      .run(taskId, taskId);
+  }
+
+  validationBaseline(taskId: string, execId: string): Record<string, { hash: string; size: number }> | undefined {
+    const row = this.db.prepare("SELECT data FROM validation_baselines WHERE task_id = ? AND exec_id = ?")
+      .get(taskId, execId) as { data: string } | undefined;
+    if (!row) return undefined;
+    try {
+      const parsed = JSON.parse(row.data) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+      for (const value of Object.values(parsed as Record<string, unknown>)) {
+        const info = value as { hash?: unknown; size?: unknown } | null;
+        if (!info || typeof info.hash !== "string" || typeof info.size !== "number") return undefined;
+      }
+      return parsed as Record<string, { hash: string; size: number }>;
+    } catch { return undefined; }
   }
 
   event(taskId: string | null, message: string, level: AuditEvent["level"] = "info") {

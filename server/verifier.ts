@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { redact, relativePath, sensitive } from "./supervised-files";
+import { redact } from "./supervised-files";
+import { classifyDiff, normalizeDiffPath } from "./diff-privacy";
 import { parseReply } from "./supervised-protocol";
 import { collector, completeDelivery, contextProtocol, pageRequest, pageStream, validateCitation, type Delivery } from "./etapas-evidence";
 import { readMarkdown } from "./etapas-markdown";
@@ -20,12 +21,28 @@ export interface VerifierBundle {
   needsPages?: string[];
   indexOffset?: number;
   evidenceExclusions?: string[];
+  /**
+   * Caminhos operacionais do chamador — ex.: `task.runtimePolicy.paths`.
+   * Só os dois nomes conhecidos (`cookies-muse.txt` e
+   * `metrics_history.jsonl`), exatos e case-sensitive, podem dispensar,
+   * e somente modificação referente só ao próprio caminho: criação,
+   * remoção, rename/copy e material misto bloqueiam como pendente.
+   * Qualquer outro nome listado é ignorado e código continua visível.
+   * Conteúdo e nome do caminho dispensado não entram no prompt
+   * (omissão `@operacional`, `source: "config"`, conta em `waived`).
+   */
+  operationalPaths?: string[];
 }
 
 export function verifierEvidence(bundle: VerifierBundle): Delivery {
   const { revision } = bundle;
   const originals = reviewDiffs(bundle.diffs);
-  const capture = collector({ ...bundle, budget: 265_000, indexBudget: 22_000 });
+  const exclusions = new Set((bundle.evidenceExclusions ?? [])
+    .map(path => path.replaceAll("\\", "/")));
+  // `@operacional` é o marcador interno da dispensa operacional: registra
+  // a dispensa sem nomear o caminho protegido no prompt ou no estado.
+  const capture = collector({ ...bundle, budget: 265_000, indexBudget: 22_000,
+    evidenceExclusions: [...exclusions, "@operacional"] });
   if (bundle.diffsUnavailable || (bundle.diffsTruncated && !originals)) {
     capture.missing("@diffs", "Patches indisponíveis ou projeção incompleta");
   }
@@ -55,14 +72,29 @@ export function verifierEvidence(bundle: VerifierBundle): Delivery {
   // Reserve one excerpt per file before expanding any one patch.
   const patchSize = Math.min(8000, Math.max(256, Math.floor((265_000 - capture.reserved()) / Math.max(1, diffs.length)) - 400));
   for (const diff of diffs) {
-    if (capture.excluded(diff.file)) continue;
-    try { relativePath(diff.file); } catch { capture.missing(diff.file, "Caminho inválido"); continue; }
-    if (sensitive(diff.file)) { capture.missing(diff.file, "Arquivo sensível"); continue; }
-    if (!diff.patch?.trim() || /\0|^Binary files .* differ|^GIT binary patch/m.test(diff.patch)) {
-      capture.missing(diff.file, "Patch binário ou vazio");
+    const file = normalizeDiffPath(diff.file);
+    const privacy = classifyDiff(diff, bundle.operationalPaths);
+    if (privacy.waivableOperational) { capture.excluded("@operacional"); continue; }
+    // Dispensa explícita do operador (evidenceExclusions) só vale para
+    // modificação isolada: criação, remoção, rename/copy e material misto
+    // nunca são dispensados, mesmo com o caminho principal listado.
+    if (file && exclusions.has(file) && !privacy.mixed && !privacy.rename
+      && !privacy.creation && !privacy.deletion && !privacy.encoded) {
+      capture.excluded(diff.file);
       continue;
     }
-    for (const p of pageStream([{ path: redact(diff.file), text: diff.patch, revision }], patchSize)) capture.offer(p, !p.continuation);
+    if (!file) { capture.missing("@invalido", "Caminho inválido"); continue; }
+    if (privacy.protected) { capture.missing("@protegido", "Arquivo sensível; forneça evidência segura da entrega."); continue; }
+    const named = privacy.operational ? "@operacional" : redact(file);
+    if (privacy.mixed) {
+      capture.missing(named, "Patch misto ou renomeação insegura");
+      continue;
+    }
+    if (!diff.patch?.trim() || privacy.binary) {
+      capture.missing(named, "Patch binário ou vazio");
+      continue;
+    }
+    for (const p of pageStream([{ path: redact(file), text: diff.patch, revision }], patchSize)) capture.offer(p, !p.continuation);
   }
   return capture.finish();
 }
@@ -106,6 +138,8 @@ export function parseVerifierReply(result: string) {
 }
 
 export function validateReferences(verdict: z.infer<typeof schema>, bundle: VerifierBundle, delivery = verifierEvidence(bundle)) {
+  if (verdict.approved && delivery.omissions.some(item => item.source === "capture" && item.path === "@protegido"))
+    throw new Error("Trechos obrigatórios pendentes. Arquivo protegido: forneça evidência segura da entrega.");
   if (verdict.needsPages || (verdict.approved && !completeDelivery(delivery, bundle.revision))) throw new Error("Trechos obrigatórios pendentes.");
   for (const ref of verdict.references) {
     if (!validateCitation(ref, delivery.pages, bundle.revision, verdict.approved)) {

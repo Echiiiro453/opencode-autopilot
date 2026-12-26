@@ -17,6 +17,11 @@ import type {
   Task,
   TaskSessionDetail,
 } from "../shared/types";
+import { classifyDiff, type DiffLike } from "./diff-privacy";
+import { redact } from "./supervised-files";
+
+export type { DiffLike, DiffPrivacy, DiffWithholdReason } from "./diff-privacy";
+export { classifyDiff, normalizeDiffPath, OPERATIONAL_DIFF_PATHS, protectedDiffPath } from "./diff-privacy";
 
 export const emptySessionDetail = (): TaskSessionDetail => ({
   messages: [], permissions: [], diffs: [], awaitingForms: false,
@@ -85,12 +90,12 @@ export function publicMessages(messages: SessionMessageInfo[]): SessionMessageVi
   for (const message of messages) {
     if (message.type === "user") {
       if (message.text.trim()) {
-        views.push({ id: message.id, role: "user", text: cap(message.text, MAX_MESSAGE_TEXT), createdAt: message.time.created });
+        views.push({ id: message.id, role: "user", text: cap(redact(message.text), MAX_MESSAGE_TEXT), createdAt: message.time.created });
       }
     } else if (message.type === "assistant") {
       const text = message.content.filter(part => part.type === "text").map(part => part.text).join("\n\n");
       if (text.trim()) {
-        views.push({ id: message.id, role: "assistant", text: cap(text, MAX_MESSAGE_TEXT), createdAt: message.time.created });
+        views.push({ id: message.id, role: "assistant", text: cap(redact(text), MAX_MESSAGE_TEXT), createdAt: message.time.created });
       }
     }
   }
@@ -128,7 +133,7 @@ export function projectPermission(permission: PermissionRequest): PermissionView
   return {
     id: String(permission.id),
     action: permission.action,
-    resources: permission.resources.slice(0, 20).map(resource => cap(String(resource), 500)),
+    resources: permission.resources.slice(0, 20).map(resource => cap(redact(String(resource)), 500)),
   };
 }
 
@@ -142,10 +147,47 @@ export function permissionBelongsTo(permission: PermissionRequest, sessionID: st
 const originals = new WeakMap<object, FileDiffInfo[]>();
 export function reviewDiffs(views: object) { return originals.get(views); }
 
-export function projectDiffs(diffs: FileDiffInfo[]): DiffView[] {
+export interface PublicDiffFilterResult<T extends DiffLike> {
+  /** Somente diffs seguros para exposição pública, em cópias rasas. */
+  diffs: T[];
+  /** Quantos diffs foram retidos; nenhum caminho retido é nomeado. */
+  withheld: number;
+}
+
+/**
+ * Filtro de privacidade para diffs públicos (contrato para app/scheduler):
+ *
+ * - Retém diff de arquivo protegido/sensível (inclusive nome codificado
+ *   em `file`), dos dois nomes operacionais conhecidos listados em
+ *   `operationalPaths` (`cookies-muse.txt`, `metrics_history.jsonl`,
+ *   exatos e case-sensitive), patch misto (outro arquivo nos cabeçalhos,
+ *   inclusive segunda seção unificada ---/+++ sem `diff --git`),
+ *   rename/copy inseguro, patch binário e caminho inválido.
+ * - Preserva verbatim código seguro — inclusive código ou outro nome
+ *   listado como operacional e rename seguro entre caminhos de código.
+ * - Não muta a entrada e não nomeia caminhos retidos: só devolve a
+ *   contagem em `withheld`.
+ * - A associação privada com os originais (WeakMap, nunca serializada) é
+ *   transferida ao array filtrado. Assim, se ele for entregue ao
+ *   verificador em processo, o verificador ainda enxerga os diffs retidos
+ *   para bloquear ou dispensar; a serialização pública só leva `diffs`.
+ */
+export function filterPublicDiffs<T extends DiffLike>(
+  diffs: readonly T[],
+  operationalPaths?: readonly string[],
+): PublicDiffFilterResult<T> {
+  const safe = diffs.filter(diff => classifyDiff(diff, operationalPaths).safe)
+    .map(diff => ({ ...diff, patch: redact(diff.patch) }));
+  originals.set(safe, originals.get(diffs as object) ?? diffs as unknown as FileDiffInfo[]);
+  return { diffs: safe, withheld: diffs.length - safe.length };
+}
+
+export function projectDiffs(diffs: FileDiffInfo[], operationalPaths?: readonly string[]): DiffView[] {
   const views: DiffView[] = [];
   let budget = MAX_TOTAL_PATCH_TEXT;
-  for (const diff of diffs.slice(0, MAX_DIFFS)) {
+  // Retidos não consomem orçamento público; os originais completos seguem
+  // associados em privado para o verificador bloquear/dispensar.
+  for (const diff of filterPublicDiffs(diffs, operationalPaths).diffs.slice(0, MAX_DIFFS)) {
     if (budget <= 0) break;
     const patch = cap(diff.patch, Math.min(MAX_PATCH_TEXT, budget));
     budget -= patch.length;
@@ -161,7 +203,7 @@ export function projectDiffs(diffs: FileDiffInfo[]): DiffView[] {
   return views;
 }
 
-/** True when projectDiffs dropped files or capped a patch. */
+/** True when projectDiffs dropped/withheld files or capped a patch. */
 export function diffsTruncated(diffs: FileDiffInfo[], views: DiffView[]): boolean {
   return views.length < diffs.length
     || views.some((view, index) => view.patch.length < (diffs[index]?.patch.length ?? 0));

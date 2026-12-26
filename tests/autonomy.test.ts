@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { initialPrompt, type Adapter, type AutoResolveResult, type SessionSnapshot } from '../server/adapter';
 import { Scheduler } from '../server/scheduler';
+import { normalizeRuntime } from '../server/runtime-policy';
+import { telegramTaskAlerts, taskStatusObserver } from '../server/telegram';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { ReviewButton } from '../src/runtime-policy-ui';
+import { createApp } from '../server/app';
 import { Store, type NewTask } from '../server/store';
 import { autonomousFormAnswer, completionSignal, emptySessionDetail } from '../server/opencode-public';
 import { discoverValidationCommand } from '../server/validation-discovery';
@@ -751,7 +758,7 @@ test('restart validating autonomia total: recuperavel, fila livre', async t => {
 const uuid = () => randomUUID();
 const validacoes = (store: Store, id: string) => store.reportEntries(id).filter(item => item.kind === 'validation').length;
 const plan = (s: Setup, id: string) => s.scheduler.resumePlan(id);
-async function phase(s: Setup, id: string, action: 'continue' | 'verify_only' | 'validate_only' | 'new_session',
+async function phase(s: Setup, id: string, action: 'continue' | 'verify_only' | 'validate_only' | 'new_session' | 'check_state',
   requestId = uuid()) {
   const p = await s.scheduler.resumePlan(id);
   return s.scheduler.resumePhase(id, { action, requestId, expectedAttempt: p.attempt, expectedGeneration: p.generation });
@@ -1128,4 +1135,800 @@ test('R08: reinício com validação em curso executa no máximo um comando auto
     await scheduler.shutdown();
     store.close();
   }
+});
+
+// ===== V234: ciclo de revalidação =====
+const comandoLog = 'node -e ' + Q + "require('fs').appendFileSync('gateway.log','x');console.log(9)" + Q;
+async function validarManual(s: Setup, id: string, esperado: number) {
+  await phase(s, id, 'validate_only');
+  await waitFor('validação manual V234', () => s.store.get(id).status === 'paused' && validacoes(s.store, id) === esperado);
+}
+// Bloco oficial do Apêndice A da especificação (adicionado uma vez ao fim do arquivo).
+async function validar234(t: TestContext, command: string) {
+  const s = await pausaInvalida(t, { maxAttempts: 0 });
+  const antes = s.task();
+  const id = antes.id;
+  const criadas = s.adapter.created.length;
+  s.scheduler.configureValidation(id, command);
+  await phase(s, id, 'validate_only');
+  await waitFor('fim da validação isolada', () =>
+    s.task().status === 'paused' && validacoes(s.store, id) === 1);
+  const atual = s.task();
+  assert.equal(atual.sessionId, antes.sessionId);
+  assert.equal(atual.attempt, antes.attempt);
+  assert.equal(atual.cycles, antes.cycles);
+  assert.equal(atual.result, antes.result);
+  assert.equal(s.adapter.created.length, criadas);
+  assert.equal(s.adapter.continued.length, 0);
+  return { s, id, atual, p: await plan(s, id) };
+}
+const gravar234 = (nome: 'gateway.log' | 'fonte.ts' | '.autopilot/saida.log') =>
+  `node -e "const f=require('fs');f.mkdirSync('.autopilot',{recursive:true});f.appendFileSync('${nome}','registro');console.log(12345)"`;
+
+test('V234-1 saída zero e alteração sem classificação exigem diagnóstico', async t => {
+  const { s, id, atual, p } = await validar234(t, gravar234('gateway.log'));
+  assert.equal(p.workspaceChanged, true);
+  assert.equal(p.actions.find(a => a.action === 'verify_only')?.available, false);
+  await assert.rejects(phase(s, id, 'verify_only'));
+  assert.equal(s.adapter.continued.length, 0);
+  assert.doesNotMatch(atual.reason ?? '', /repetir somente a revisão/i);
+  assert.match([atual.reason, ...p.reasons].join(' '), /gateway\.log/i);
+});
+
+test('V234-2 fonte criada pelo comando com saída zero impede revisão', async t => {
+  const { s, id, p } = await validar234(t, gravar234('fonte.ts'));
+  assert.equal(p.workspaceChanged, true);
+  assert.equal(p.actions.find(a => a.action === 'verify_only')?.available, false);
+  await assert.rejects(phase(s, id, 'verify_only'));
+  assert.equal(s.task().status, 'paused');
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('V234-3 duas execuções iguais com mudança recorrente pedem reconciliação', async t => {
+  const { s, id } = await validar234(t, gravar234('gateway.log'));
+  const primeira = await plan(s, id);
+  if (primeira.actions.find(a => a.action === 'validate_only')?.available) {
+    await phase(s, id, 'validate_only');
+    await waitFor('segunda coleta', () =>
+      validacoes(s.store, id) === 2 && s.task().status === 'paused');
+  }
+  const p = await plan(s, id);
+  assert.equal(p.recommendation, 'reconcile');
+  assert.equal(p.actions.find(a => a.action === 'verify_only')?.available, false);
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('V234-4 saída operacional já isolada permite verificar sem nova execução', async t => {
+  const { s, id, p, atual } = await validar234(t, gravar234('.autopilot/saida.log'));
+  assert.equal(p.workspaceChanged, false);
+  assert.equal(p.recommendation, 'verify_only');
+  s.adapter.verifierReply = () => ({ latestResult: approval });
+  await phase(s, id, 'verify_only');
+  await waitFor('parecer válido', () => s.task().status === 'completed');
+  assert.equal(validacoes(s.store, id), 1);
+  assert.equal(s.task().sessionId, atual.sessionId);
+  assert.equal(s.task().attempt, atual.attempt);
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('V234-5 edição após a prévia bloqueia a revisão mesmo com a geração anterior', async t => {
+  const { s, id, p } = await validar234(t, 'node -e "console.log(12345)"');
+  assert.equal(p.recommendation, 'verify_only');
+  const n = s.adapter.created.length;
+  await writeFile(join(s.root, 'proj', 'fonte.ts'), 'export const valor = 2;');
+  await assert.rejects(s.scheduler.resumePhase(id, { action: 'verify_only',
+    requestId: uuid(), expectedAttempt: p.attempt, expectedGeneration: p.generation }));
+  assert.equal(s.task().status, 'paused');
+  assert.equal(s.adapter.created.length, n);
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('V234 extra: remoção e renomeação pelo comando são categorizadas no delta', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  await writeFile(join(s.root, 'proj', 'velho.txt'), 'a');
+  await writeFile(join(s.root, 'proj', 'apagar.txt'), 'b');
+  const script = "const fs=require('fs');fs.renameSync('velho.txt','novo.txt');fs.rmSync('apagar.txt');console.log(1)";
+  s.scheduler.configureValidation(id, 'node -e ' + Q + script + Q);
+  await validarManual(s, id, 1);
+  const delta = s.task().lastValidation?.deltaAB;
+  assert.deepEqual(delta?.added, ['novo.txt']);
+  assert.deepEqual(delta?.removed, ['apagar.txt', 'velho.txt']);
+  assert.match(s.task().reason, /novo\.txt/);
+  assert.equal(s.task().resume?.pauseCode, 'validation_diverged');
+});
+test('V234 extra: fonte real e log mudando juntos são ambos listados', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  await writeFile(join(s.root, 'proj', 'fonte.ts'), 'export const a = 1;');
+  const script = "const fs=require('fs');fs.appendFileSync('fonte.ts','//x');fs.appendFileSync('gateway.log','x');console.log(1)";
+  s.scheduler.configureValidation(id, 'node -e ' + Q + script + Q);
+  await validarManual(s, id, 1);
+  const delta = s.task().lastValidation?.deltaAB;
+  assert.deepEqual(delta?.modified, ['fonte.ts']);
+  assert.deepEqual(delta?.added, ['gateway.log']);
+  const p = await plan(s, id);
+  assert.equal(p.divergedDuring, true);
+  assert.match(p.deltaDuring ?? '', /fonte\.ts/);
+  assert.match(p.deltaDuring ?? '', /gateway\.log/);
+});
+test('V234 extra: escrita após a coleta B vira divergência posterior e bloqueia a revisão', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  s.scheduler.configureValidation(id, 'node -e "console.log(7)"');
+  await validarManual(s, id, 1);
+  await writeFile(join(s.root, 'proj', 'depois.txt'), 'tarde');
+  const p = await plan(s, id);
+  assert.equal(p.divergedDuring, false);
+  assert.equal(p.divergedAfter, true);
+  assert.match(p.reasons.join(' '), /O projeto mudou após a validação\./);
+  assert.match(p.deltaAfter ?? '', /depois\.txt/);
+  assert.ok(p.comparisons.some(line => line.startsWith('B→C: divergiu')));
+  assert.equal(p.recommendation, 'validate_only');
+  assert.equal(p.actions.find(a => a.action === 'verify_only')?.available, false);
+  assert.equal(p.actions.find(a => a.action === 'check_state')?.available, true);
+});
+test('V234 extra: leitura incompleta suspende a aprovação sem inferir inofensividade', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  const script = "const fs=require('fs');fs.mkdirSync('alvo',{recursive:true});try{fs.symlinkSync('alvo','link','junction')}catch{}console.log(1)";
+  s.scheduler.configureValidation(id, 'node -e ' + Q + script + Q);
+  await validarManual(s, id, 1);
+  assert.equal(s.task().lastValidation?.deltaAB?.readError, 'depois');
+  const p = await plan(s, id);
+  assert.equal(p.historyAvailable, false);
+  assert.match(p.reasons.join(' '), /comparação A→B não foi possível/);
+  assert.equal(p.actions.find(a => a.action === 'verify_only')?.available, false);
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('V234 extra: cancelamento durante validate_only cancela e nada é despachado depois', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  const criadas = s.adapter.created.length;
+  s.scheduler.configureValidation(id, 'node -e "setTimeout(()=>{},5000)"');
+  await phase(s, id, 'validate_only');
+  await waitFor('validando', () => s.task().status === 'validating');
+  s.scheduler.stopTask(id, 'cancelled');
+  await waitFor('cancelada', () => s.task().status === 'cancelled');
+  assert.equal(validacoes(s.store, id), 1);
+  assert.equal(s.task().lastValidation?.interrupted, true);
+  assert.equal(s.adapter.continued.length, 0);
+  assert.equal(s.adapter.created.length, criadas);
+});
+test('V234 extra: clique duplo com o mesmo requestId executa uma única validação', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  s.scheduler.configureValidation(id, comandoLog);
+  const pedido = uuid();
+  const [a, b] = await Promise.allSettled([phase(s, id, 'validate_only', pedido), phase(s, id, 'validate_only', pedido)]);
+  assert.equal(a.status, 'fulfilled');
+  assert.equal(b.status, 'fulfilled');
+  await waitFor('uma validação', () => s.task().status === 'paused' && validacoes(s.store, id) === 1);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(validacoes(s.store, id), 1, 'replay idempotente não repete o comando');
+});
+test('V234 extra: falha do comando mostra o código de saída e não promove a prova', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  s.scheduler.configureValidation(id, 'node -e "process.exit(3)"');
+  await validarManual(s, id, 1);
+  assert.match(s.task().reason, /código de saída 3/);
+  assert.equal(s.task().lastValidation?.exitCode, 3);
+  const p = await plan(s, id);
+  assert.equal(p.validationValid, false);
+  assert.match(p.reasons.join(' '), /código de saída 3/);
+  assert.equal(p.actions.find(a => a.action === 'verify_only')?.available, false);
+  assert.equal(p.actions.find(a => a.action === 'validate_only')?.available, true);
+});
+test('V234 extra: autonomia total com divergência pausa sem verificador nem executor', async t => {
+  const s = await verifying(t, { validationCommand: comandoLog });
+  await s.scheduler.tick();
+  await waitFor('pausa por divergência', () => s.task().status === 'paused');
+  assert.match(s.task().reason, /gateway\.log/);
+  assert.equal(s.task().resume?.resumePhase, 'reconciliation');
+  assert.equal(s.task().resume?.pauseCode, 'validation_diverged');
+  assert.equal(s.adapter.created.length, 1, 'somente o executor foi criado');
+  assert.equal(s.adapter.continued.length, 0);
+});
+test('V234 extra: comando idêntico preserva prova e recorrência; diferente invalida', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  s.scheduler.configureValidation(id, 'node -e "console.log(7)"');
+  await validarManual(s, id, 1);
+  const saida = s.task().validationOutput;
+  s.scheduler.configureValidation(id, 'node -e "console.log(7)"');
+  assert.equal(s.task().validationOutput, saida, 'prova intacta');
+  assert.equal((await plan(s, id)).recommendation, 'verify_only');
+  assert.ok(s.store.events().some(e => e.message.includes('prova e recorrência preservadas')));
+  s.scheduler.configureValidation(id, 'node -e "console.log(8)"');
+  assert.equal(s.task().validationOutput, '', 'comando diferente invalida a prova');
+});
+test('V234 extra: retomada clássica e de 8h não contornam a divergência', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  s.scheduler.configureValidation(id, comandoLog);
+  await validarManual(s, id, 1);
+  const criadas = s.adapter.created.length;
+  await s.scheduler.resumeTask(id);
+  assert.equal(s.task().status, 'paused');
+  assert.match(s.task().reason, /gateway\.log/);
+  await s.scheduler.resumeLongRunning(id);
+  assert.equal(s.task().status, 'paused');
+  assert.equal(s.adapter.continued.length, 0, 'executor não foi chamado');
+  assert.equal(s.adapter.created.length, criadas, 'nenhuma sessão nova');
+  assert.equal(validacoes(s.store, id), 1, 'nenhuma revalidação por conta própria');
+});
+
+test('V234 extra: saída do reconcile libera uma revalidação e a estável encerra a recorrência', async t => {
+  const s = await pausaInvalida(t);
+  const antes = s.task();
+  const id = antes.id;
+  s.scheduler.configureValidation(id, comandoLog);
+  await validarManual(s, id, 1);
+  await validarManual(s, id, 2);
+  let p = await plan(s, id);
+  assert.equal(p.recommendation, 'reconcile');
+  assert.equal(p.recurred, true);
+  assert.equal(p.actions.find(a => a.action === 'check_state')?.available, true);
+  const antesDaConferencia = validacoes(s.store, id);
+  await phase(s, id, 'check_state');
+  assert.equal(validacoes(s.store, id), antesDaConferencia, 'conferir estado não executa comando');
+  assert.ok(s.store.events().some(e => e.message.startsWith('Conferência de estado registrada (somente leitura):')));
+  p = await plan(s, id);
+  assert.equal(p.recommendation, 'validate_only', 'uma revalidação explícita liberada');
+  assert.equal(p.actions.find(a => a.action === 'validate_only')?.available, true);
+  assert.equal(p.actions.find(a => a.action === 'verify_only')?.available, false, 'conferência nunca abre a revisão');
+  s.scheduler.configureValidation(id, 'node -e "console.log(7)"');
+  await validarManual(s, id, 3);
+  assert.equal(s.task().revalidation?.count, 0, 'validação estável encerra a recorrência');
+  assert.equal(s.task().revalidation?.decided, false);
+  p = await plan(s, id);
+  assert.equal(p.recommendation, 'verify_only');
+  s.adapter.verifierReply = () => ({ latestResult: approval, tokens: 5, costUsd: 0.1 });
+  await phase(s, id, 'verify_only');
+  await waitFor('conclusão após reconcile', () => s.task().status === 'completed');
+  assert.equal(s.task().attempt, antes.attempt);
+  assert.equal(s.task().sessionId, antes.sessionId);
+  assert.equal(s.adapter.continued.length, 0, 'zero continuações do executor');
+});
+test('V234 extra: recorrência decidida persiste após reinício do banco', async t => {
+  const s = await setup(t);
+  const db = join(s.root, 'data', 'recorrencia.sqlite');
+  const store = new Store(db);
+  const scheduler = new Scheduler(store, s.adapter, 'opencode', s.root);
+  const s2 = { ...s, store, scheduler } as Setup;
+  const { id } = addTask(store, { verifierModel: 'p/revisor' });
+  await scheduler.tick();
+  s.adapter.snapshot = finished();
+  s.adapter.verifierReply = () => ({ latestResult: 'inválido' });
+  await scheduler.tick();
+  await waitFor('pausa da revisão', () => store.get(id).status === 'paused');
+  scheduler.configureValidation(id, comandoLog);
+  await validarManual(s2, id, 1);
+  await validarManual(s2, id, 2);
+  assert.equal(store.get(id).revalidation?.decided, true);
+  store.close();
+  const store2 = new Store(db);
+  const scheduler2 = new Scheduler(store2, s.adapter, 'opencode', s.root);
+  try {
+    const p = await scheduler2.resumePlan(id);
+    assert.equal(p.recommendation, 'reconcile', 'decisão persiste após reabrir o banco');
+    assert.equal(p.recurred, true);
+    assert.equal(p.actions.find(a => a.action === 'validate_only')?.available, false);
+    assert.equal(p.actions.find(a => a.action === 'check_state')?.available, true);
+    assert.ok(store2.validationBaseline(id, store2.get(id).lastValidation!.id), 'índice B persiste');
+  } finally { store2.close(); }
+});
+test('V234 extra: tarefa legada sem histórico conclui na mesma tentativa após validar limpo', async t => {
+  const s = await setup(t);
+  const db = join(s.root, 'data', 'legada-v234.sqlite');
+  const before = new Store(db);
+  const { id } = addTask(before, { verifierModel: 'p/revisor', maxAttempts: 0, validationCommand: 'node -e "console.log(1)"' });
+  before.update(id, { status: 'paused', attempt: 12, cycles: 2, dispatch: 'sent', sessionId: 'ses_legado', promptId: 'msg_legado',
+    result: 'Resultado público\nAUTOPILOT_DONE', validationOutput: 'saída antiga', reason: 'Pausa antiga.',
+    verifier: { sessionId: 'ses_revisor', promptId: 'msg_revisor', dispatch: 'done', startedAt: Date.now(), rounds: 3, verdict: 'invalid', reason: 'inválido' } });
+  const raw = JSON.parse((before.db.prepare('SELECT data FROM tasks WHERE id = ?').get(id) as { data: string }).data);
+  delete raw.resume; delete raw.generation; delete raw.lastValidation; delete raw.revalidation;
+  before.db.prepare('UPDATE tasks SET data = ? WHERE id = ?').run(JSON.stringify(raw), id);
+  before.close();
+  const store = new Store(db);
+  const scheduler = new Scheduler(store, s.adapter, 'opencode', s.root);
+  const s2 = { ...s, store, scheduler } as Setup;
+  try {
+    const p1 = await scheduler.resumePlan(id);
+    assert.ok(p1.reasons.includes('Histórico de arquivos indisponível nesta versão.'));
+    assert.equal(p1.recommendation, 'reconcile');
+    assert.equal(p1.actions.find(a => a.action === 'validate_only')?.available, true, 'validação controlada permitida');
+    assert.equal(p1.actions.find(a => a.action === 'verify_only')?.available, false);
+    const p2 = await scheduler.resumePlan(id);
+    assert.equal(p2.recommendation, 'reconcile');
+    assert.equal(validacoes(store, id), 0, 'prévia consultada duas vezes não executa comando');
+    scheduler.configureValidation(id, 'node -e "console.log(7)"');
+    await validarManual(s2, id, 1);
+    assert.equal((await scheduler.resumePlan(id)).recommendation, 'verify_only');
+    s.adapter.snapshot = finished();
+    s.adapter.verifierReply = () => ({ latestResult: approval, tokens: 5, costUsd: 0.1 });
+    await phase(s2, id, 'verify_only');
+    await waitFor('conclusão legada', () => store.get(id).status === 'completed');
+    const done = store.get(id);
+    assert.equal(done.attempt, 12, 'tentativa preservada');
+    assert.equal(done.sessionId, 'ses_legado', 'sessão preservada');
+    assert.equal(done.cycles, 2, 'ciclos preservados');
+    assert.match(done.result, /Resultado público/);
+    assert.equal(s.adapter.continued.length, 0, 'zero continuações do executor');
+    assert.equal(s.adapter.created.length, 1, 'somente a sessão de revisão');
+    assert.equal(s.adapter.created[0].supervisionRole, 'verifier');
+  } finally { store.close(); }
+});
+
+test('V234 extra: relatório concorda com a prévia, sem caminho sensível e sem mudar com truncamento', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  const script = "const fs=require('fs');fs.appendFileSync('.env','x');fs.appendFileSync('gateway.log','x');console.log('y'.repeat(100000))";
+  s.scheduler.configureValidation(id, 'node -e ' + Q + script + Q);
+  await validarManual(s, id, 1);
+  const p = await plan(s, id);
+  assert.equal(p.divergedDuring, true, 'truncamento da saída não muda a classificação');
+  const server = createApp(s.store, s.scheduler).listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  try {
+    const address = server.address() as { port: number };
+    const res = await fetch(`http://127.0.0.1:${address.port}/api/tasks/${id}/report`);
+    assert.equal(res.status, 200);
+    const report = await res.text();
+    assert.match(report, /## Estado atual para retomada/);
+    assert.match(report, /Horário da consulta: \d{4}-/);
+    assert.match(report, /Fase: reconciliation/);
+    assert.match(report, /Código de pausa: validation_diverged/);
+    assert.match(report, /A→B: divergiu durante a validação/);
+    assert.match(report, /gateway\.log/);
+    assert.match(report, new RegExp(`Ação permitida \\(recomendação\\): ${p.recommendation}`));
+    assert.match(report, /O comando não forneceu casos individuais em formato reconhecido/);
+    assert.doesNotMatch(report, /\.env/, 'nenhum caminho sensível aparece');
+  } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+});
+test('V234 extra: relatório de revisão já aprovada concorda com a prévia', async t => {
+  const s = await pausaInvalida(t);
+  const id = s.task().id;
+  s.scheduler.configureValidation(id, 'node -e "console.log(7)"');
+  await validarManual(s, id, 1);
+  s.adapter.verifierReply = () => ({ latestResult: approval, tokens: 5, costUsd: 0.1 });
+  await phase(s, id, 'verify_only');
+  await waitFor('aprovada', () => s.task().status === 'completed');
+  const p = await plan(s, id);
+  assert.equal(p.recommendation, 'none');
+  const server = createApp(s.store, s.scheduler).listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  try {
+    const address = server.address() as { port: number };
+    const report = await (await fetch(`http://127.0.0.1:${address.port}/api/tasks/${id}/report`)).text();
+    assert.match(report, /## Estado atual para retomada/);
+    assert.match(report, /A→B: sem divergência durante a validação/);
+    assert.match(report, /Ação permitida \(recomendação\): none/);
+    assert.match(report, /Revisão já aprovada/);
+  } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+});
+test('V234 extra: parecer inválido distingue formato de referência inválida', async t => {
+  const formato = await pausaInvalida(t);
+  assert.match(formato.task().verifier?.reason ?? '', /fora do formato esperado/);
+  assert.match(formato.task().reason, /Último motivo:.*fora do formato esperado/);
+  const referencia = await verifying(t);
+  referencia.adapter.verifierReply = () => ({ latestResult: approval.replace('Resultado público', 'inventado') });
+  await referencia.scheduler.tick();
+  await waitFor('referência inválida', () => referencia.task().status === 'paused');
+  assert.match(referencia.task().verifier?.reason ?? '', /Referência ou página inválida/);
+  assert.equal(referencia.task().verifier?.verdict, 'invalid', 'resposta inválida nunca vira aprovação ou reprovação');
+});
+test('V234 extra: índice B tem retenção de duas execuções e leitura corrompida é ausente', async t => {
+  const s = await setup(t);
+  const files = { 'a.txt': { hash: 'h1', size: 1 } };
+  s.store.saveValidationBaseline('tarefa', 'exec-1', files);
+  s.store.saveValidationBaseline('tarefa', 'exec-2', files);
+  s.store.saveValidationBaseline('tarefa', 'exec-3', files);
+  assert.equal(s.store.validationBaseline('tarefa', 'exec-1'), undefined, 'mais antiga descartada');
+  assert.deepEqual(s.store.validationBaseline('tarefa', 'exec-3'), files);
+  s.store.db.prepare("INSERT OR REPLACE INTO validation_baselines VALUES ('tarefa', 'exec-x', 'não-json')").run();
+  assert.equal(s.store.validationBaseline('tarefa', 'exec-x'), undefined);
+});
+
+const p0Paths = ['cookies-muse.txt', 'metrics_history.jsonl'];
+function runtimeInput(task: Task, paths = p0Paths, critical: string[] = []) {
+  return { attempt: task.attempt, generation: task.generation ?? 0, paths, critical, confirm: true };
+}
+
+for (const [rotulo, arquivos, habilitar, permitir] of [
+  ['01 metrica', ['metrics_history.jsonl'], true, true],
+  ['02 cookie e metrica', ['cookies-muse.txt', 'metrics_history.jsonl'], true, true],
+  ['03 junto com codigo', ['cookies-muse.txt', 'metrics_history.jsonl', 'server.py'], true, false],
+  ['04 caminho parecido', ['metrics_history.jsonl.bak'], true, false],
+  ['05 sem politica', ['metrics_history.jsonl'], false, false],
+  ['06 caminho em outra pasta', ['tests/metrics_history.jsonl'], true, false]
+] as const) {
+  test('RUNTIME-P0-' + rotulo, async t => {
+    const s = await verifying(t, {
+      validationCommand: 'node -e "console.log(12345)"',
+    });
+    const raiz = join(s.root, 'proj');
+    await mkdir(join(raiz, 'tests'), { recursive: true });
+    for (const f of arquivos) await writeFile(join(raiz, f), 'antes');
+    if (habilitar) s.store.update(s.task().id, { runtimePolicy: normalizeRuntime(raiz, p0Paths, []) });
+    const antes = s.task();
+    let escreveu = false;
+    s.adapter.onPoll = async task => {
+      if (task.supervisionRole !== 'verifier' || escreveu) return;
+      escreveu = true;
+      for (const f of arquivos) await writeFile(join(raiz, f), 'depois');
+    };
+    await s.scheduler.tick();
+    await waitFor('parecer ou bloqueio', () =>
+      ['paused', 'completed', 'failed'].includes(s.task().status));
+    const atual = s.task();
+    assert.equal(escreveu, true);
+    assert.equal(atual.sessionId, antes.sessionId);
+    assert.equal(atual.attempt, antes.attempt);
+    assert.equal(s.adapter.continued.length, 0);
+    assert.equal(validacoes(s.store, atual.id), 1);
+    assert.equal(atual.status, permitir ? 'completed' : 'paused', atual.reason);
+    if (permitir) assert.equal(atual.verifier?.verdict, 'approved');
+    else assert.equal(atual.resume?.pauseCode, 'workspace_changed');
+  });
+}
+
+test('RUNTIME-P0-07 prova continua valida apos a coleta manual', async t => {
+  const s = await pausaInvalida(t, { maxAttempts: 0 });
+  const id = s.task().id;
+  const path = join(s.root, 'proj', 'metrics_history.jsonl');
+  await writeFile(path, 'antes');
+  await s.scheduler.configureRuntime(id, runtimeInput(s.task()));
+  s.scheduler.configureValidation(id, 'node -e "console.log(12345)"');
+  await phase(s, id, 'validate_only');
+  await waitFor('coleta manual', () =>
+    s.task().status === 'paused' && validacoes(s.store, id) === 1);
+  await writeFile(path, 'depois');
+  const p = await plan(s, id);
+  assert.equal(p.recommendation, 'verify_only');
+  assert.equal(p.actions.find(a => a.action === 'verify_only')?.available, true);
+  s.adapter.verifierReply = () => ({ latestResult: approval });
+  await phase(s, id, 'verify_only');
+  await waitFor('aprovacao', () => s.task().status === 'completed');
+  assert.equal(validacoes(s.store, id), 1);
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('RUNTIME-P0-08 conteudo de cookies nunca chega ao parecer', async () => {
+  const { buildVerifierPrompt } = await import('../server/verifier');
+  const marca = 'DADO_FICTICIO_NAO_PUBLICAR_774';
+  const prompt = buildVerifierPrompt({
+    objective: 'Conferir mudanca', instructions: '', result: 'feito',
+    validationCommand: '', validationOutput: '', revision: 'a'.repeat(64),
+    diffsTruncated: false, diffs: [
+      { file: 'cookies-muse.txt', patch: '+' + marca },
+      { file: 'server.py', patch: '+CODIGO_VISIVEL_774' }
+    ]
+  });
+  assert.equal(prompt.includes('CODIGO_VISIVEL_774'), true);
+  assert.equal(prompt.includes(marca), false);
+});
+
+for (const [name, reply, verdict] of [
+  ['09 aprovação', approval, 'approved'], ['10 reprovação', rejection, 'rejected'], ['11 inválido', '???', 'invalid'],
+] as const) test('RUNTIME-P0-' + name + ' na mesma tentativa e sessão', async t => {
+  const s = await pausaInvalida(t, { maxInvalidReviews: 1 });
+  const { id, sessionId } = s.task();
+  const root = join(s.root, 'proj');
+  for (const path of p0Paths) await writeFile(join(root, path), 'antes');
+  s.store.update(id, { cycles: 3 });
+  s.scheduler.configureValidation(id, `node -e "const fs=require('fs');fs.appendFileSync('../runs.txt','1');fs.appendFileSync('metrics_history.jsonl','A-B');console.log(1)"`);
+  const input = runtimeInput(s.task());
+  const created = s.adapter.created.length;
+  const saved = s.task();
+  assert.equal((await s.scheduler.configureRuntime(id, { ...input, confirm: false })).changed, true);
+  assert.deepEqual(s.task(), saved);
+  await s.scheduler.configureRuntime(id, input);
+  await assert.rejects(s.scheduler.configureRuntime(id, input), { status: 409 });
+  await validarManual(s, id, 1);
+  assert.deepEqual(s.task().lastValidation?.runtimeAB, [p0Paths[1]]);
+  const before = s.task();
+  await s.scheduler.configureRuntime(id, runtimeInput(before, [...p0Paths].reverse()));
+  assert.deepEqual(s.task(), before);
+  await writeFile(join(root, p0Paths[1]), 'B-C');
+  assert.match((await plan(s, id)).comparisons.join(' '), /B→C: Atividade tolerada/);
+  s.adapter.onPoll = async task => {
+    if (task.supervisionRole !== 'verifier') return;
+    for (const path of p0Paths) await writeFile(join(root, path), 'C-D durante o parecer');
+  };
+  s.adapter.verifierReply = () => ({ latestResult: reply });
+  await phase(s, id, 'verify_only');
+  await waitFor('parecer', () => s.task().status !== 'verifying');
+  assert.equal(s.task().verifier?.verdict, verdict, s.task().reason);
+  assert.equal(s.task().attempt, 1);
+  assert.equal(s.task().cycles, 3);
+  assert.equal(s.task().sessionId, sessionId);
+  assert.equal(s.adapter.created.length, created + 1);
+  assert.equal(await readFile(join(s.root, 'runs.txt'), 'utf8'), '1');
+  assert.equal(validacoes(s.store, id), 1);
+  assert.equal(s.adapter.continued.length, 0);
+  assert.match(s.task().lastValidation?.reviewComparison ?? '', /cookies-muse.txt, metrics_history.jsonl/);
+  if (verdict === 'rejected') assert.match(s.task().verifier?.reason ?? '', /Falta cobertura/);
+});
+
+test('RUNTIME-P0-12 prova persiste em SQLite e índice truncado não vale', async t => {
+  const s = await pausaInvalida(t);
+  const { id } = s.task();
+  await writeFile(join(s.root, 'proj', p0Paths[0]), 'inicial');
+  await s.scheduler.configureRuntime(id, runtimeInput(s.task()));
+  s.scheduler.configureValidation(id, 'node -e "console.log(1)"');
+  await validarManual(s, id, 1);
+  const db = join(s.root, 'snapshot.sqlite');
+  const { backup } = await import('node:sqlite');
+  await backup(s.store.db, db);
+  const store = new Store(db);
+  try {
+    const scheduler = new Scheduler(store, s.adapter, 'opencode', s.root);
+    await writeFile(join(s.root, 'proj', p0Paths[0]), 'outra observação');
+    assert.equal((await scheduler.resumePlan(id)).recommendation, 'verify_only');
+    const policy = store.get(id).runtimePolicy!;
+    store.update(id, { runtimePolicy: { ...policy, version: 2 } });
+    assert.equal((await scheduler.resumePlan(id)).recommendation, 'reconcile');
+    store.update(id, { runtimePolicy: policy });
+    store.saveValidationBaseline(id, store.get(id).lastValidation!.id, {});
+    assert.equal((await scheduler.resumePlan(id)).recommendation, 'validate_only');
+    await scheduler.configureRuntime(id, runtimeInput(store.get(id), []));
+    assert.equal(store.get(id).runtimePolicy, null);
+    assert.equal(store.get(id).validationOutput, '');
+  } finally { store.close(); }
+});
+
+test('RUNTIME-P0-13 duas abas, escopo crítico e posição 101', async t => {
+  const s = await pausaInvalida(t);
+  const { id } = s.task();
+  const root = join(s.root, 'proj');
+  for (const path of p0Paths) await writeFile(join(root, path), 'antes');
+  await s.scheduler.configureRuntime(id, runtimeInput(s.task(), p0Paths, [p0Paths[0]]));
+  s.scheduler.configureValidation(id, 'node -e "console.log(1)"');
+  const p = await plan(s, id);
+  const run = () => s.scheduler.resumePhase(id, { expectedAttempt: p.attempt, expectedGeneration: p.generation,
+    requestId: uuid(), action: 'validate_only' });
+  const results = await Promise.allSettled([run(), run()]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  await assert.rejects(s.scheduler.configureRuntime(id, runtimeInput(s.task(), [])), { status: 409 });
+  await waitFor('uma validação', () => s.task().status === 'paused');
+  assert.equal(validacoes(s.store, id), 1);
+  await writeFile(join(root, p0Paths[0]), 'crítico mudou');
+  assert.equal((await plan(s, id)).recommendation, 'validate_only');
+  await writeFile(join(root, p0Paths[0]), 'antes');
+  assert.equal((await plan(s, id)).recommendation, 'verify_only');
+  await Promise.all(Array.from({ length: 101 }, (_, i) => writeFile(join(root, `arquivo${i}`), 'x')));
+  const changed = await plan(s, id);
+  assert.equal(changed.recommendation, 'validate_only');
+  assert.match(changed.deltaAfter ?? '', /91 nome/);
+});
+
+test('RUNTIME-P0-14 segunda página conserva revisão e não repete validação', async t => {
+  const s = await verifying(t, { validationCommand: 'node -e "console.log(7)"' });
+  const root = join(s.root, 'proj');
+  const metric = join(root, p0Paths[1]);
+  await writeFile(metric, 'A');
+  s.store.update(s.task().id, { runtimePolicy: normalizeRuntime(root, p0Paths, []) });
+  let rounds = 0;
+  s.adapter.verifierReply = () => ({ latestResult: ++rounds === 1
+    ? JSON.stringify({ needsPages: ['RESULT_PAGE_ID'] }) : approval });
+  s.adapter.onPoll = async task => {
+    if (task.supervisionRole === 'verifier') await writeFile(metric, 'nova coleta ' + rounds);
+  };
+  await s.scheduler.tick();
+  await waitFor('segunda página', () => ['paused', 'completed'].includes(s.task().status));
+  assert.equal(s.task().status, 'completed', s.task().reason);
+  assert.equal(rounds, 2);
+  assert.equal(validacoes(s.store, s.task().id), 1);
+  for (const prompt of s.adapter.prompts.values()) assert.ok(prompt.includes(s.task().lastValidation!.hashB!));
+});
+
+test('RUNTIME-P0-15 patch protegido fora de prompts, reparo, rotas e notificações', async t => {
+  const s = await verifying(t, { maxCycles: 1 });
+  const marker = 'DADO_FICTICIO_NAO_PUBLICAR_774';
+  const id = s.task().id;
+  s.adapter.sessionDetail = async () => ({ ...emptySessionDetail(), diffs: [
+    ...p0Paths.map(file => ({ file, patch: '+' + marker, status: 'added' as const, additions: 1, deletions: 0 })),
+    { file: 'server.py', patch: '+CODIGO_VISIVEL_774', status: 'added' as const, additions: 1, deletions: 0 },
+  ] });
+  const sent: string[] = [];
+  const alerts = telegramTaskAlerts('fake', 'fake', async (_url, init) => {
+    sent.push(String(init?.body));
+    return new Response('ok');
+  })!;
+  const observer = taskStatusObserver(s.store.list(), alerts);
+  s.store.onChange = () => observer(s.store.list());
+  s.adapter.verifierReply = () => ({ latestResult: rejection });
+  await s.scheduler.tick();
+  await waitFor('reparo autorizado', () => s.adapter.continued.length === 1);
+  assert.ok(sent.length);
+  assert.match([...s.adapter.prompts.values()].join(' '), /CODIGO_VISIVEL_774/);
+  assert.match(s.adapter.continued[0].text, /server\.py/);
+  const server = createApp(s.store, s.scheduler).listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  try {
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/api`;
+    for (const path of ['state', `tasks/${id}/session`, `tasks/${id}/report`, `tasks/${id}/resume-plan`]) {
+      const res = await fetch(`${base}/${path}`);
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      assert.equal(text.includes(marker), false, path);
+      if (path.endsWith('/session')) assert.match(text, /CODIGO_VISIVEL_774/);
+    }
+    assert.equal(JSON.stringify([sent, s.store.events(), s.store.reportEntries(id), s.adapter.continued,
+      [...s.adapter.prompts.values()]]).includes(marker), false);
+  } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+});
+
+for (const kind of ['modificado', 'novo', 'removido'] as const) {
+  test(`RUNTIME-P0-16 código ${kind} durante a revisão junto com atividade tolerada`, async t => {
+    const s = await verifying(t, { validationCommand: 'node -e "console.log(1)"' });
+    const root = join(s.root, 'proj');
+    await mkdir(join(root, 'tests'));
+    const code = ['server.py', 'tests/server.test.py'];
+    for (const path of [...p0Paths, ...kind === 'novo' ? [] : code]) await writeFile(join(root, path), 'A');
+    s.store.update(s.task().id, { runtimePolicy: normalizeRuntime(root, p0Paths, []) });
+    s.adapter.onPoll = async task => {
+      if (task.supervisionRole !== 'verifier') return;
+      for (const path of p0Paths) await writeFile(join(root, path), 'durante a revisão');
+      for (const path of code) {
+        if (kind === 'removido') await rm(join(root, path));
+        else await writeFile(join(root, path), 'D');
+      }
+    };
+    await s.scheduler.tick();
+    await waitFor('parecer descartado', () => s.task().status === 'paused');
+    assert.equal(s.task().resume?.pauseCode, 'workspace_changed');
+    assert.match(s.task().reason, /server\.py.*tests\/server\.test\.py.*Atividade tolerada/);
+    assert.equal((await plan(s, s.task().id)).recommendation, 'validate_only');
+    assert.equal(s.adapter.continued.length, 0);
+  });
+}
+
+test('RUNTIME-P0-17 mudança de política e de instrução invalidam a prova, replay mantém erro', async t => {
+  const s = await pausaInvalida(t);
+  const { id } = s.task();
+  s.scheduler.configureValidation(id, 'node -e "console.log(123)"');
+  await validarManual(s, id, 1);
+  await s.scheduler.configureRuntime(id, runtimeInput(s.task()));
+  assert.equal((await plan(s, id)).recommendation, 'validate_only');
+  const stale = { action: 'verify_only' as const, requestId: uuid(),
+    expectedGeneration: s.task().generation!, expectedAttempt: s.task().attempt };
+  for (let i = 0; i < 2; i++) await assert.rejects(s.scheduler.resumePhase(id, stale), { status: 409 });
+  await validarManual(s, id, 2);
+  s.store.update(id, { instructionsQueue: [{ id: uuid(), text: 'Outro objetivo', status: 'running', fileName: '', createdAt: Date.now() }] });
+  assert.equal((await plan(s, id)).recommendation, 'validate_only');
+});
+
+test('RUNTIME-P0-18 8h preserva o executor e a prova após escrita operacional', async t => {
+  const s = await pausaInvalida(t);
+  const { id } = s.task();
+  const path = join(s.root, 'proj', p0Paths[1]);
+  await writeFile(path, 'antes');
+  await s.scheduler.configureRuntime(id, runtimeInput(s.task()));
+  s.scheduler.configureValidation(id, 'node -e "console.log(1)"');
+  await validarManual(s, id, 1);
+  await writeFile(path, 'nova métrica');
+  s.adapter.verifierReply = () => ({ latestResult: approval });
+  await s.scheduler.resumeLongRunning(id);
+  await waitFor('parecer', () => s.task().status === 'completed');
+  assert.equal(validacoes(s.store, id), 1);
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('RUNTIME-P0-19 ingresso no índice Git em D recusa o parecer', async t => {
+  const s = await verifying(t, { validationCommand: 'node -e "console.log(1)"' });
+  const root = join(s.root, 'proj');
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, windowsHide: true });
+  git('init', '-q');
+  await writeFile(join(root, p0Paths[1]), 'a');
+  s.store.update(s.task().id, { runtimePolicy: normalizeRuntime(root, [p0Paths[1]], []) });
+  s.adapter.onPoll = async task => {
+    if (task.supervisionRole === 'verifier') git('add', p0Paths[1]);
+  };
+  await s.scheduler.tick();
+  await waitFor('índice alterado', () => s.task().status === 'paused');
+  assert.match(s.task().reason, /rastreado no índice/);
+  assert.notEqual(s.task().verifier?.verdict, 'approved');
+  assert.equal(validacoes(s.store, s.task().id), 1);
+});
+
+test('RUNTIME-P0-20 rollback preserva política, histórico e prova da geração anterior', async t => {
+  const s = await pausaInvalida(t, { validationCommand: 'node -e "console.log(1)"' });
+  const saved = s.task();
+  const history = s.store.reportEntries(saved.id);
+  s.store.db.exec(`CREATE TEMP TRIGGER interromper BEFORE INSERT ON events
+    BEGIN SELECT RAISE(ABORT, 'interrupção simulada'); END`);
+  await assert.rejects(s.scheduler.configureRuntime(saved.id, runtimeInput(saved)), /interrupção simulada/);
+  assert.deepEqual(s.task(), saved);
+  assert.deepEqual(s.store.reportEntries(saved.id), history);
+  assert.equal((await plan(s, saved.id)).recommendation, 'verify_only');
+});
+
+test('RUNTIME-P0-21 painel pausado: prévia, botão, relatório e despacho HTTP concordam', async t => {
+  const s = await pausaInvalida(t);
+  const { id } = s.task();
+  const path = join(s.root, 'proj', p0Paths[1]);
+  await writeFile(path, 'A');
+  s.scheduler.configureValidation(id, 'node -e "console.log(1)"');
+  await validarManual(s, id, 1);
+  const server = createApp(s.store, s.scheduler).listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/tasks/${id}`;
+  const post = (route: string, body: object) => fetch(base + route, { method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  async function preview(available: boolean) {
+    const before = s.task();
+    const created = s.adapter.created.length;
+    const p = await (await fetch(base + '/resume-plan')).json() as Awaited<ReturnType<typeof plan>>;
+    const action = p.actions.find(a => a.action === 'verify_only');
+    const html = renderToStaticMarkup(createElement(ReviewButton, {
+      action, primary: p.recommendation === 'verify_only', busy: false, onClick: () => {},
+    }));
+    assert.equal(html.includes('disabled'), !available);
+    assert.equal(html.includes('button primary'), available);
+    const report = await (await fetch(base + '/report')).text();
+    assert.ok(report.includes(`(recomendação): ${p.recommendation}`));
+    assert.deepEqual(s.task(), before);
+    assert.equal(s.adapter.created.length, created);
+    return { expectedAttempt: p.attempt, expectedGeneration: p.generation, requestId: uuid(), action: 'verify_only' };
+  }
+  await writeFile(path, 'mudou sem perfil');
+  assert.equal((await post('/resume-phase', await preview(false))).status, 409);
+  assert.equal((await post('/runtime-policy', runtimeInput(s.task()))).status, 200);
+  await validarManual(s, id, 2);
+  await writeFile(path, 'mudou sob o perfil');
+  s.adapter.verifierReply = () => ({ latestResult: approval });
+  assert.equal((await post('/resume-phase', await preview(true))).status, 200);
+  await waitFor('revisor HTTP', () => s.task().status === 'completed');
+  assert.equal(validacoes(s.store, id), 2);
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('RUNTIME-P0-22 saída bruta de validação redigida em reparo, retry, state, eventos, relatório e Telegram', async t => {
+  const s = await setup(t);
+  const marker = 'MARCADOR_FICTICIO_774';
+  const script = `console.log('api_key=${marker}');console.log('DIAGNOSTICO_UTIL_774 teste X falhou');process.exit(3)`;
+  const task = addTask(s.store, { workspace: join(s.root, 'proj'), maxCycles: 1,
+    validationCommand: 'node -e ' + Q + script + Q });
+  const sent: string[] = [];
+  const alerts = telegramTaskAlerts('fake', 'fake', async (_url, init) => {
+    sent.push(String(init?.body)); return new Response('ok');
+  })!;
+  const observer = taskStatusObserver(s.store.list(), alerts);
+  s.store.onChange = () => observer(s.store.list());
+  await launch(s);
+  s.adapter.snapshot = snap({ active: false, outcome: 'succeeded', result: 'feito\nAUTOPILOT_DONE', activityKey: 'done-1' });
+  await s.scheduler.tick();
+  await waitFor('reparo de validação', () => s.adapter.continued.length === 1);
+  const repair = s.adapter.continued[0]!.text;
+  assert.equal(repair.includes(marker), false, 'prompt de reparo sem marcador');
+  assert.match(repair, /DIAGNOSTICO_UTIL_774/, 'diagnóstico útil preservado no reparo');
+  assert.match(repair, /código de saída 3/, 'código de saída preservado no reparo');
+  // Registro legado cru no armazenamento privado: vistas e prompts redigem
+  // sem mutar o original do qual hashes de prova são calculados.
+  s.store.update(task.id, { status: 'failed',
+    validationOutput: `api_key=${marker}\nDIAGNOSTICO_UTIL_774`,
+    result: `parcial Bearer ${marker}`, reason: `falhou api_key=${marker}`,
+    retryContext: `anterior api_key=${marker}\nDIAGNOSTICO_UTIL_774` });
+  s.store.event(task.id, `evento api_key=${marker}`, 'error');
+  const prompt = initialPrompt(s.store.get(task.id));
+  assert.equal(prompt.includes(marker), false, 'prompt do executor/retry sem marcador');
+  assert.match(prompt, /DIAGNOSTICO_UTIL_774/);
+  const server = createApp(s.store, s.scheduler).listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  try {
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/api`;
+    const state = await (await fetch(base + '/state')).text();
+    assert.equal(state.includes(marker), false, '/api/state e eventos sem marcador');
+    assert.match(state, /DIAGNOSTICO_UTIL_774/, 'diagnóstico útil preservado no state');
+    const report = await (await fetch(`${base}/tasks/${task.id}/report`)).text();
+    assert.equal(report.includes(marker), false, 'relatório sem marcador');
+  } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+  assert.equal(JSON.stringify(sent).includes(marker), false, 'Telegram sem marcador');
+  assert.ok(s.store.get(task.id).validationOutput.includes(marker),
+    'armazenamento privado original não foi mutado pela vista');
 });

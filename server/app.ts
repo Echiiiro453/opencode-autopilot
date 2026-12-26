@@ -3,14 +3,14 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import type { ServerResponse } from "node:http";
-import { verifierSummary, type Snapshot, type Task } from "../shared/types";
-import { caseSummary, commandSummary, excerpt, redact } from "./supervised-files";
+import { MUSE_RUNTIME_FILES, verifierSummary, type Snapshot, type Task } from "../shared/types";
+import { caseSummary, commandSummary, excerpt, redact, sensitive } from "./supervised-files";
 import { reportedUsage } from "../shared/supervised";
 import type { Store } from "./store";
 import type { Scheduler } from "./scheduler";
 import { resolveWorkspace } from "./workspace";
 import { ConfigurationError, HttpError } from "./errors";
-import { emptySessionDetail } from "./opencode-public";
+import { emptySessionDetail, filterPublicDiffs } from "./opencode-public";
 import { projectRoot } from "./config";
 import { parseSessionExport, SESSION_EXPORT_MAX_BYTES } from "../shared/session-export";
 import { supervisedRoutes } from "./supervised-routes";
@@ -124,6 +124,106 @@ const instructionSchema = z.object({
   fileName: z.string().trim().max(255).regex(/^[^\\/\r\n]*$/, "Nome de arquivo inválido.").default(""),
 }).strict().refine(input => !input.fileName || /\.(md|markdown)$/i.test(input.fileName), "Use um arquivo .md ou .markdown.");
 
+// Arquivos de execução (seção 6): somente o operador, em tarefa clássica
+// pausada, pela mesma proteção local/origem da rota de validação. A criação
+// de tarefa não aceita runtimePolicy (taskSchema é strict e não o declara).
+// confirm=false é prévia sem escrita; confirm=true aplica; as duas listas
+// vazias desativam o perfil. Somente os dois literais na raiz são aceitos:
+// sem campo livre, sem diretórios e sem variantes.
+const runtimeFileSchema = z.enum(MUSE_RUNTIME_FILES);
+const runtimeFileListSchema = z.array(runtimeFileSchema).max(2)
+  .refine(values => new Set(values).size === values.length, "Arquivo repetido.");
+const runtimePolicySchema = z.object({
+  attempt: z.number().int().min(0),
+  generation: z.number().int().min(0),
+  paths: runtimeFileListSchema,
+  critical: runtimeFileListSchema,
+  confirm: z.boolean(),
+}).strict().refine(input => input.paths.length > 0 || input.critical.length === 0, {
+  message: "Selecione ao menos um arquivo volátil ou deixe as duas listas vazias para desativar o perfil.",
+  path: ["paths"],
+});
+
+/**
+ * Vista pública da tarefa: observationsB/binding/hashes são metadado
+ * privado e nunca saem; texto derivado de execução (resultado, saída de
+ * validação, motivo, retry/etapa anterior, fila de instruções, parecer)
+ * sai redigido. É só a vista — o armazenamento privado original, do qual
+ * hashes de prova são calculados, não é mutado. Diagnóstico útil (status,
+ * código de saída, linhas sem padrão de segredo) é preservado.
+ */
+function publicTask(task: Task): Task {
+  const clean = (value: string | undefined) => value === undefined ? undefined : redact(value);
+  const view: Task = {
+    ...task,
+    title: redact(task.title), objective: redact(task.objective),
+    instructionsMarkdown: clean(task.instructionsMarkdown),
+    sessionContext: clean(task.sessionContext),
+    previousTaskContext: clean(task.previousTaskContext),
+    retryContext: clean(task.retryContext),
+    initialResult: clean(task.initialResult),
+    initialValidationOutput: clean(task.initialValidationOutput),
+    result: redact(task.result), validationOutput: redact(task.validationOutput),
+    reason: redact(task.reason), validationCommand: redact(task.validationCommand),
+    instructionsQueue: task.instructionsQueue?.map(item => ({
+      ...item, text: redact(item.text), result: clean(item.result),
+      validationOutput: clean(item.validationOutput),
+    })),
+    verifier: task.verifier ? {
+      ...task.verifier, reason: clean(task.verifier.reason),
+      references: task.verifier.references?.map(ref => ({ ...ref, path: redact(ref.path) })),
+    } : task.verifier,
+    revalidation: task.revalidation ? {
+      ...task.revalidation, lastPaths: task.revalidation.lastPaths?.map(path => redact(path)),
+    } : task.revalidation,
+  };
+  if (task.lastValidation) {
+    const { observationsB, binding, hashA, hashB, ...lastValidation } = task.lastValidation;
+    view.lastValidation = {
+      ...lastValidation, command: redact(lastValidation.command),
+      readFailure: clean(lastValidation.readFailure),
+      dispatchComparison: clean(lastValidation.dispatchComparison),
+      reviewComparison: clean(lastValidation.reviewComparison),
+      deltaAB: lastValidation.deltaAB ? {
+        ...lastValidation.deltaAB,
+        modified: lastValidation.deltaAB.modified.map(path => redact(path)),
+        added: lastValidation.deltaAB.added.map(path => redact(path)),
+        removed: lastValidation.deltaAB.removed.map(path => redact(path)),
+        readError: clean(lastValidation.deltaAB.readError),
+      } : lastValidation.deltaAB,
+    };
+  }
+  if (task.resume?.basis) {
+    const { revision, validationOutputHash, ...basis } = task.resume.basis;
+    view.resume = { ...task.resume, basis: { ...basis, validationCommand: clean(basis.validationCommand) } };
+  }
+  return view;
+}
+
+/** Nomes sensíveis da política nunca são nomeados no relatório baixável. */
+function omitSensitivePolicyNames(text: string): string {
+  let result = text;
+  for (const name of MUSE_RUNTIME_FILES) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    result = result.replace(new RegExp(escaped, "gi"), "[arquivo sensível omitido]");
+  }
+  return result;
+}
+
+function runtimePolicySummary(task: Task): string {
+  const policy = task.runtimePolicy;
+  if (!policy) return "Arquivos de execução: nenhum perfil ativo.";
+  const names = (paths: string[]) => {
+    const visible = paths.filter(path => !sensitive(path));
+    const omitted = paths.length - visible.length;
+    const parts = [...visible, ...(omitted ? [`${omitted} nome(s) sensível(is) omitido(s)`] : [])];
+    return parts.length ? parts.join(", ") : "nenhum";
+  };
+  return `Arquivos de execução: perfil ${policy.profile} v${policy.version}; `
+    + `voláteis tolerados (metadados): ${names(policy.paths.filter(path => !policy.critical.includes(path)))}; `
+    + `críticos (nunca tolerados): ${names(policy.critical)}.`;
+}
+
 type SseResponse = Pick<ServerResponse, "write" | "once" | "on" | "end" | "destroyed" | "writableEnded">;
 
 /**
@@ -188,7 +288,10 @@ export function createApp(store: Store, scheduler: Scheduler) {
   const app = express();
   const streams = new SseHub();
   const snapshot = (): Snapshot => ({
-    tasks: store.list(), events: store.events(), paused: store.paused,
+    tasks: store.list().map(publicTask),
+    // Eventos também são vista: mensagem redigida, registro original intacto.
+    events: store.events().map(event => ({ ...event, message: redact(event.message) })),
+    paused: store.paused,
     supervised: scheduler.supervisor.db.publicState(),
     mode: scheduler.mode, workspaceRoot: scheduler.workspaceRoot, allowAnyWorkspace: scheduler.allowAnyWorkspace, connection: scheduler.connection,
   });
@@ -289,7 +392,13 @@ export function createApp(store: Store, scheduler: Scheduler) {
       return;
     }
     try {
-      res.json(await scheduler.adapter.sessionDetail(task));
+      const detail = await scheduler.adapter.sessionDetail(task);
+      const filtered = filterPublicDiffs(detail.diffs ?? [], task.runtimePolicy?.paths);
+      res.json({
+        ...detail,
+        diffs: filtered.diffs,
+        ...(filtered.withheld ? { diffsTruncated: true } : {}),
+      });
     } catch {
       res.status(502).json({ error: "Não foi possível consultar a sessão no OpenCode." });
     }
@@ -339,7 +448,7 @@ export function createApp(store: Store, scheduler: Scheduler) {
   });
   app.post("/api/tasks/:id/resume-phase", async (req, res) => {
     const input = z.object({
-      action: z.enum(["continue", "verify_only", "validate_only", "new_session"]),
+      action: z.enum(["continue", "verify_only", "validate_only", "new_session", "check_state"]),
       requestId: z.string().uuid(),
       expectedAttempt: z.number().int().min(0),
       expectedGeneration: z.number().int().min(0),
@@ -352,13 +461,21 @@ export function createApp(store: Store, scheduler: Scheduler) {
     scheduler.configureValidation(req.params.id, input.command);
     res.json({ ok: true });
   });
+  // Seção 6: arquivos de execução do operador, mesma proteção da validação
+  // (middleware local/origem/JSON) e tarefa clássica pausada imposta pelo
+  // scheduler. confirm=false devolve a prévia normalizada sem escrever;
+  // confirm=true aplica (listas vazias desativam) e invalida a prova.
+  app.post("/api/tasks/:id/runtime-policy", async (req, res) => {
+    const input = runtimePolicySchema.parse(req.body);
+    res.json(await scheduler.configureRuntime(req.params.id, input));
+  });
   app.post("/api/tasks/:id/limits", (req, res) => {
     scheduler.updateLimits(req.params.id, limitsEditSchema.parse(req.body));
     res.json({ ok: true });
   });
   app.post("/api/tasks/:id/selection", async (req, res) => {
     const task = await scheduler.updateSelection(req.params.id, selectionEditSchema.parse(req.body));
-    res.json({ ok: true, task });
+    res.json({ ok: true, task: publicTask(task) });
   });
   app.post("/api/tasks/:id/instructions", (req, res) => {
     const input = instructionSchema.parse(req.body);
@@ -374,9 +491,14 @@ export function createApp(store: Store, scheduler: Scheduler) {
     else { res.status(404).json({ error: "Ação não encontrada." }); return; }
     res.json({ ok: true });
   });
-  app.get("/api/tasks/:id/report", (req, res) => {
+  app.get("/api/tasks/:id/report", async (req, res) => {
     const task = store.get(req.params.id);
+    const generationStart = task.generation ?? 0;
+    const consultedAt = new Date().toISOString();
+    // Somente leitura: a prévia de retomada não executa comando nem toca na sessão.
+    const plan = await scheduler.resumePlan(task.id).catch(() => undefined);
     const history = store.reportEntries(task.id);
+    const lastPause = history.findLast(entry => entry.kind === "pause");
     const attempts = store.db.prepare("SELECT data FROM attempts WHERE task_id=? ORDER BY attempt").all(task.id)
       .map(row => JSON.parse(String(row.data)) as Task).concat(task);
     const usage = reportedUsage([], attempts);
@@ -407,6 +529,7 @@ export function createApp(store: Store, scheduler: Scheduler) {
       "## Resultado", excerpt(task.result) || "Sem resultado.",
       "## Validação", task.validationCommand ? `Comando configurado: ${commandSummary(task.validationCommand)}` : "Nenhum comando configurado.",
       ...(!history.some(h => h.kind === "validation") ? [task.validationOutput ? "Histórico detalhado indisponível." : "Não executada."] : []),
+      runtimePolicySummary(task),
       "## Histórico", `Reparos: ${history.filter(h => h.kind === "repair").length} · Coletas de testes: ${history.filter(h => h.kind === "validation").length}`,
       ...history.map(h => {
         const prefix = `${new Date(h.at).toISOString()} · tentativa ${h.attempt}`;
@@ -414,10 +537,21 @@ export function createApp(store: Store, scheduler: Scheduler) {
         if (h.kind === "verification") return `${prefix} · Verificador: ${h.verdict} · revisão ${h.revision ?? "indisponível"} · material pendente: ${h.pending ?? "indisponível"} · ${excerpt(h.reason)}`;
         return `${prefix} · ${h.kind === "pause" ? "Pausa" : "Reparo"}: ${excerpt(h.reason)}`;
       }),
-      ...(task.reason ? ["## Observação", excerpt(task.reason)] : []),
+      ...(lastPause?.kind === "pause" ? ["## Razão histórica da pausa", excerpt(lastPause.reason)] : []),
+      "## Estado atual para retomada",
+      `Horário da consulta: ${consultedAt}`,
+      `Fase: ${task.resume?.resumePhase ?? "indisponível"} | Tentativa: ${task.attempt} | Geração: ${generationStart} | Código de pausa: ${task.resume?.pauseCode ?? "indisponível"}`,
+      `Saída de validação (resumo sanitizado): ${task.validationOutput ? `código de saída ${task.lastValidation?.exitCode ?? "indisponível"}; ${task.validationOutput.length} caracteres registrados, conteúdo omitido no relatório` : "sem saída registrada"}`,
+      `Comparações disponíveis: ${plan?.comparisons.join("; ") ?? "indisponíveis nesta consulta"}`,
+      `Resumo das diferenças na entrega: ${[plan?.divergedDuring && plan.deltaDuring, plan?.deltaAfter].filter(Boolean).join("; ") || "consulte as comparações disponíveis"}`,
+      `Ação permitida (recomendação): ${plan?.recommendation ?? "indisponível"}${plan?.reasons.length ? ` — ${plan.reasons.join(" ")}` : ""}`,
     ].map(redact).join("\n\n");
+    // Comparisons/observações e motivos podem nomear arquivos voláteis;
+    // nomes sensíveis da política nunca saem no relatório baixável.
+    const sanitizedReport = omitSensitivePolicyNames(report)
+      + ((store.get(task.id).generation ?? 0) !== generationStart ? "\n\nPrévia possivelmente vencida; atualize." : "");
     res.setHeader("Content-Disposition", `attachment; filename="autopilot-${task.id}.md"`);
-    res.type("text/markdown").send(report);
+    res.type("text/markdown").send(sanitizedReport);
   });
   supervisedRoutes(app, scheduler.supervisor);
   app.use("/api", (_req, res) => res.status(404).json({ error: "Rota não encontrada." }));

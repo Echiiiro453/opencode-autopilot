@@ -79,7 +79,17 @@ test("agentes: somente primary/all nao hidden, projecao sem system", () => {
 test("selecao de modelo: task vence env, env e fallback, formato validado", () => {
   assert.equal(resolveTaskModel({ model: "a/b" }, "c/d"), "a/b");
   assert.equal(resolveTaskModel({}, "zcode-proxy/glm-5.4"), "zcode-proxy/glm-5.4");
-  assert.equal(resolveTaskModel({}, undefined), undefined);
+  const previous = process.env.OPENCODE_MODEL;
+  try {
+    process.env.OPENCODE_MODEL = "zcode-proxy/glm-5.4";
+    assert.equal(resolveTaskModel({}), "zcode-proxy/glm-5.4");
+    assert.equal(resolveTaskModel({ model: "a/b" }), "a/b");
+    delete process.env.OPENCODE_MODEL;
+    assert.equal(resolveTaskModel({}), undefined);
+  } finally {
+    if (previous === undefined) delete process.env.OPENCODE_MODEL;
+    else process.env.OPENCODE_MODEL = previous;
+  }
   assert.deepEqual(parseModelRef("zcode-proxy/glm-5.4"), { providerID: "zcode-proxy", id: "glm-5.4" });
   assert.deepEqual(parseModelRef("p/a/b"), { providerID: "p", id: "a/b" });
   assert.equal(parseModelRef("sem-barra"), undefined);

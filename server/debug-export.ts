@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import yazl from "yazl";
 import type { Task } from "../shared/types";
-import type { DiagnosticEvent, ReportEntry } from "./store";
+import { projectPageStats, type DiagnosticEvent, type ReportEntry } from "./store";
 
 const FORMAT_VERSION = 1;
 const MAX_ARCHIVE_BYTES = 20 * 1024 * 1024;
@@ -19,7 +19,7 @@ const utc = (n?: number | null) => n ? new Date(n).toISOString() : null;
 const oneOf = <T extends string>(value: unknown, allowed: readonly T[]) =>
   typeof value === "string" && allowed.includes(value as T) ? value as T : undefined;
 const nonnegativeInt = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
-const pauseCodes = new Set(["verifier_transport", "verifier_invalid_reviews", "verifier_no_progress", "verifier_page_invalid",
+const pauseCodes = new Set(["mission_sources", "mission_loop", "mission_evidence", "verifier_round_limit", "verifier_transport", "verifier_invalid_reviews", "verifier_no_progress", "verifier_page_invalid",
   "verifier_page_queue_limit", "verifier_config", "verifier_rejected_manual", "workspace_changed", "workspace_read_error",
   "service_restart", "limit", "validation_failed", "validation_diverged", "verifier_interrupted"]);
 
@@ -29,6 +29,7 @@ function eventProjection(events: ExportEvent[]) {
     attempt: nonnegativeInt(item.data.attempt), cycle: nonnegativeInt(item.data.cycle),
     review: item.data.round === undefined ? null : `R${item.data.round}`,
     operationId: `OP${i + 1}`,
+    pages: item.data.operation === "parse_reply" ? projectPageStats(item.data.pages) : undefined,
     phase: oneOf(item.data.phase, ["execution", "validation", "verification", "resume"] as const) ?? null,
     operation: oneOf(item.data.operation, ["phase", "session_detail", "build_evidence", "build_prompt", "create_session",
       "send_prompt", "poll_session", "parse_reply", "validate_citation", "compare_workspace", "interrupt", "restore",
@@ -117,7 +118,10 @@ export async function buildDebugArchive(task: Task, reports: ReportEntry[], even
   });
   addLines("timeline.jsonl", withAvailability(selected, "Nenhum evento detalhado disponível para esta tarefa."));
   addLines("review/rounds.jsonl", withAvailability(projections.reviews, "Histórico de vereditos estruturados indisponível."));
-  addLines("review/pages.jsonl", [{ available: false, reason: "Contadores detalhados de páginas ainda não instrumentados." }]);
+  addLines("review/pages.jsonl", withAvailability(selected.flatMap(e => e.pages ? [{
+    seq: e.seq, at: e.at, attempt: e.attempt, cycle: e.cycle, review: e.review,
+    ...e.pages, resent: e.pages.sent - e.pages.novel,
+  }] : []), "Contadores de páginas indisponíveis no intervalo exportado."));
   addLines("review/transport.jsonl", withAvailability(
     selected.filter(e => ["create_session", "send_prompt", "poll_session", "session_detail"].includes(e.operation)),
     "Histórico detalhado de transporte indisponível."));
@@ -125,7 +129,10 @@ export async function buildDebugArchive(task: Task, reports: ReportEntry[], even
   addLines("workspace/comparisons.jsonl", [{ available: false, reason: "Comparações detalhadas de workspace ainda não instrumentadas." }]);
   addLines("resume/checkpoints.jsonl", withAvailability(projections.checkpoints, "Histórico de checkpoints anterior à instrumentação indisponível."));
   addJson("usage.json", { available: true, reported: { tokens: task.tokens, costUsd: task.costUsd },
-    verifier: task.verifierUsage ?? { available: false }, reservationsIncluded: false });
+    // Same scope as TaskActivity. Verifier usage is already included in reported.
+    panelTotals: { tokens: (task.spentTokens ?? 0) + task.tokens, costUsd: (task.spentCostUsd ?? 0) + task.costUsd },
+    verifier: task.verifierUsage ? { tokens: task.verifierUsage.tokens, costUsd: task.verifierUsage.costUsd }
+      : { available: false }, reservationsIncluded: false });
   addJson("service/health.json", options.includeService
     ? { available: true, platform: service.platform, nodeVersion: service.nodeVersion, appVersion: service.appVersion,
       integration: "estado externo não consultado durante exportação", scope: "esta tarefa e suas fontes locais" }

@@ -8,7 +8,8 @@ export type ResumeAction = "continue" | "verify_only" | "validate_only" | "confi
 export const VALIDATION_POLICY = "workspace-revision/v2";
 
 export function validationPolicy(task: Task) {
-  return task.runtimePolicy ? `${VALIDATION_POLICY}/${hashText(JSON.stringify(task.runtimePolicy))}` : VALIDATION_POLICY;
+  const base = task.runtimePolicy ? `${VALIDATION_POLICY}/${hashText(JSON.stringify(task.runtimePolicy))}` : VALIDATION_POLICY;
+  return task.missionRules ? base + "/matrix/" + hashText(task.missionRules) : base;
 }
 
 export function proofBinding(task: Task, output: string, execution: NonNullable<Task["lastValidation"]>) {

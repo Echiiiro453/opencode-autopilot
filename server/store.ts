@@ -13,7 +13,24 @@ export type ReportEntry = { at: number; attempt: number } & (
   { kind: "verification"; verdict: string; revision?: string; pending?: number; reason: string }
 );
 
+// Explicit numeric projection at both the persistence and export boundaries.
+export function projectPageStats(raw: unknown) {
+  if (!raw || typeof raw !== "object") return;
+  const data = raw as Record<string, unknown>;
+  const decision = (["request", "cursor", "approved", "rejected", "invalid"] as const)
+    .find(key => key === data.decision);
+  if (!decision || typeof data.final !== "boolean") return;
+  const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value)
+    && value >= 0 && value <= 10_000_000 ? value : undefined;
+  const sent = count(data.sent), novel = count(data.novel), pending = count(data.pending);
+  const requested = count(data.requested), freshRequests = count(data.freshRequests), repeated = count(data.repeated);
+  if (sent === undefined || novel === undefined || pending === undefined || requested === undefined
+    || freshRequests === undefined || repeated === undefined || novel > sent || repeated + freshRequests > requested) return;
+  return { decision, final: data.final, sent, novel, pending, requested, freshRequests, repeated };
+}
+
 export interface DiagnosticEvent {
+  pages?: ReturnType<typeof projectPageStats>;
   operation: "phase" | "session_detail" | "build_evidence" | "build_prompt" | "create_session" |
     "send_prompt" | "poll_session" | "parse_reply" | "validate_citation" | "compare_workspace" |
     "interrupt" | "restore" | "validation" | "resume" | "pause" | "failure";
@@ -46,6 +63,7 @@ const nullableFinite = finite.nullable().default(null);
  * the whole snapshot; a truly corrupt record is isolated by list().
  */
 const taskRecordSchema = z.object({
+  missionRules: z.string().max(6000).optional(),
   id: z.string().min(1),
   title: z.string(),
   objective: z.string(),
@@ -239,6 +257,7 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS diagnostic_events_by_task ON diagnostic_events(task_id, seq);
       CREATE TABLE IF NOT EXISTS diagnostic_meta (task_id TEXT PRIMARY KEY, lost_count INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS mission_books(task_id TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS validation_baselines (task_id TEXT NOT NULL, exec_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(task_id, exec_id));
     `);
   }
@@ -404,6 +423,7 @@ export class Store {
     const safe = {
       schemaVersion: 1,
       operation,
+      pages: operation === "parse_reply" ? projectPageStats(event.pages) : undefined,
       result: allowed(event.result, ["started", "ok", "error", "uncertain", "paused", "recovered"] as const) ?? "error",
       phase: allowed(event.phase, ["execution", "validation", "verification", "resume"] as const),
       cause: allowed(event.cause, ["timeout", "connection_refused", "connection_closed", "unavailable", "rate_limited",

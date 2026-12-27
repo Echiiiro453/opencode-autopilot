@@ -2348,3 +2348,252 @@ for (const changedSource of [false, true]) test('Perfil do projeto durante C→D
   assert.equal(s.adapter.continued.length, 0);
   assert.equal(validacoes(s.store, id), 1);
 });
+
+async function sevenRequests(t: TestContext, vote: string, manual = false, oversized = false) {
+  const s = await verifying(t, {instructionsMarkdown:'k'.repeat(24000)});
+  const diff = {file:'a.ts', patch:'+'+'x'.repeat(400000), additions:1, deletions:0, status:'added' as const};
+  s.adapter.sessionDetail = async () => ({...emptySessionDetail(),diffs:[diff]});
+  if (manual) {
+    s.adapter.verifierReply = () => ({latestResult:'inválido'});
+    await s.scheduler.tick();
+    await waitFor('pausa antes da ação avulsa', () => s.task().status === 'paused');
+    s.adapter.sent = [];
+  }
+  const requested = new Set<string>();
+  s.adapter.verifierReply = () => {
+    const prompt = s.adapter.sent.at(-1)!.text;
+    const ids = [...prompt.matchAll(/^([0-9a-f]{64}) a\.ts:/gm)].map(m=>m[1]);
+    const next = ids.find(id=> !requested.has(id));
+    if (requested.size >= 7 || !next) return { latestResult: vote };
+    const batch = oversized && requested.size === 6 ? ids.filter(id => !requested.has(id)).slice(0,13) : [next];
+    requested.add(next);
+    return {latestResult:JSON.stringify({version:2,needsPages:batch})};
+  };
+  if (manual) await phase(s,s.task().id,'verify_only');
+  else await s.scheduler.tick();
+  await waitFor('decisão após 7 pedidos', () => ['paused','completed','failed'].includes(s.task().status) || !!s.adapter.continued.length);
+  assert.equal(requested.size,7);
+  assert.deepEqual(s.adapter.sent.slice(0,7).map(m=>m.text.match(/^--- /gm)?.length),Array(7).fill(32));
+  return {...s,requested};
+}
+
+test('L7 sete pedidos distintos com 32 páginas e zero pendências chegam à decisão',async t=>{
+  const s=await sevenRequests(t,approval);
+  assert.equal(s.task().status,'completed',JSON.stringify({status:s.task().status,code:s.task().resume?.pauseCode,
+    reason:s.task().reason,pending:s.task().verifier?.evidence?.pending,rounds:s.task().verifier?.rounds,
+    calls:s.adapter.sent.length,noGain:s.task().resume?.review?.evidenceCollections}));
+  assert.equal(s.adapter.sent.length,8);
+  assert.equal(new Set(s.adapter.sent.map(m=>m.sessionId)).size,1);
+  const last=s.adapter.sent.at(-1)!.text;
+  assert.match(last,/Última rodada de decisão/);
+  assert.ok(last.includes([...s.requested].at(-1)!));
+  assert.doesNotMatch(last,/needsPages|Solicite de 1 a 12/);
+  assert.equal(s.adapter.continued.length,0);
+});
+
+test('L7 veto válido da decisão final vai ao executor uma única vez', async t => {
+  const s = await sevenRequests(t, rejection);
+  assert.equal(s.task().status, 'running');
+  assert.equal(s.adapter.continued.length, 1);
+  assert.equal(s.adapter.continued[0].task.sessionId, s.executor.sessionId);
+  assert.match(s.adapter.continued[0].text, /Teste o caso vazio/);
+  assert.equal(s.adapter.sent.length, 8);
+});
+
+test('L7 verificação avulsa distingue teto de rodadas de repetição e preserva o executor', async t => {
+  const s = await sevenRequests(t, rejection, true);
+  assert.equal(s.task().status, 'paused');
+  assert.equal(s.task().resume?.pauseCode, 'verifier_round_limit');
+  assert.equal(s.task().resume?.review?.evidenceCollections, 0);
+  assert.equal(s.adapter.sent.length, 7);
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('L7 nunca decide com um lote final parcial', async t => {
+  const s = await sevenRequests(t, approval, false, true);
+  assert.equal(s.task().status, 'paused');
+  assert.equal(s.task().resume?.pauseCode, 'verifier_round_limit');
+  assert.match(s.task().reason, /excede 12/);
+  assert.equal(s.adapter.sent.length, 7);
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('L7 uma nova solicitação na decisão final não dispara uma nona chamada', async t => {
+  const s = await sevenRequests(t, JSON.stringify({needsPages:['RESULT_PAGE_ID']}));
+  assert.equal(s.task().status, 'paused');
+  assert.match(s.task().reason, /rodada final/);
+  assert.equal(s.adapter.sent.length, 8);
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('L7 painel e SQLite distinguem novas e repetidas sem serializar os IDs das páginas', async t => {
+  const s = await sevenRequests(t, approval);
+  const events = s.store.diagnosticEvents(s.task().id).map(row => JSON.parse(row.data));
+  const reads = events.filter(e => e.operation === 'parse_reply');
+  assert.equal(reads.length, 8);
+  assert.equal(reads[0].pages.novel, 32);
+  assert.equal(reads[1].pages.novel, 1);
+  assert.equal(reads[6].pages.freshRequests, 1);
+  assert.equal(reads[7].pages.final, true);
+  assert.equal(reads[7].pages.decision, 'approved');
+  assert.deepEqual(reads.map(e => e.round), events.filter(e => e.operation === 'compare_workspace').map(e => e.round));
+  const html = renderToStaticMarkup(createElement(TaskActivity, {task:s.task(),events:s.store.events()}));
+  assert.match(html, /31 reenviadas/);
+  assert.match(html, /Limite de rodadas atingido/);
+  for (const id of s.requested) assert.ok(!(JSON.stringify(events) + html).includes(id));
+});
+
+import { missionOverview, parseRules, prepareMission, rememberVote, saveBook, verifyMatrix } from '../server/mission';
+import { validateSeries } from '../server/validator';
+import { link } from 'node:fs/promises';
+const oneRule = 'Isolamento entre históricos | isolation.py#prova';
+const twoCommands = '@checks-v1\nnode -e "console.log(654321)"\nnode -e "console.log(321654)"';
+test('matriz mantém código fora do último patch e exige prova nova na mesma sessão', async t => {
+  const s = await pausaInvalida(t,{ validationCommand:twoCommands });
+  const old = s.task(), id = old.id;
+  await writeFile(join(s.root,'proj','isolation.py'),'def prova():\n    assert a != b\n');
+  await s.scheduler.configureMission(id,oneRule,old.generation!);
+  assert.equal(s.task().validationOutput,'');
+  assert.equal(s.task().sessionId,old.sessionId);
+  await assert.rejects(s.scheduler.configureMission(id,'',old.generation!));
+  const count = s.adapter.sent.length;
+  s.adapter.verifierReply = () => {
+    const prompt = s.adapter.sent.at(-1)!.text;
+    const references = [['@fonte/isolation.py','assert a != b'],['validacao.txt','654321']].map(([path,quote]) => {
+      const line = prompt.split('\n').find(l => l.startsWith('--- ') && l.endsWith(' '+path));
+      return {path,quote,pageId:line?.match(/[0-9a-f]{64}/)?.[0]};
+    });
+    return {latestResult:JSON.stringify({approved:true,justification:'Comprovado.',gaps:[],references,
+      checks:[{id:'R1',status:'met',refs:[0]}]})};
+  };
+  await phase(s,id,'continue');
+  await waitFor('decisão da matriz',()=>['paused','completed'].includes(s.task().status));
+  assert.equal(s.task().status,'completed',s.task().reason);
+  assert.equal(s.adapter.sent.length,count+1);
+  assert.match(s.adapter.sent.at(-1)!.text,/321654/);
+  assert.equal(s.task().attempt,old.attempt);
+  assert.equal(missionOverview(s.store,s.task()).history.at(-1)?.rows[0].status,'met');
+});
+test('matriz recusa travessia, arquivos privados, exclusões, links e fonte divergente', async t => {
+  const s = await setup(t), root = join(s.root,'proj');
+  const task = {...addTask(s.store),missionRules:oneRule};
+  for (const p of ['../a.ts','a/../b.py','secret.py','nul.py','sessions.json','x:code.py','**.py','a/.env.py'])
+    assert.throws(()=>parseRules('Item | '+p,task));
+  assert.throws(()=>parseRules(oneRule,{...task,evidenceExclusions:['isolation.py']}));
+  await writeFile(join(root,'isolation.py'),'antes');
+  const rev = runtimeRevision(root);
+  await writeFile(join(root,'isolation.py'),'agora');
+  assert.throws(()=>prepareMission(s.store,task,root,rev));
+  await link(join(root,'isolation.py'),join(root,'outra.py'));
+  assert.throws(()=>prepareMission(s.store,task,root,runtimeRevision(root)));
+});
+test('matriz associa citações, detecta repetição e invalida só as pistas alteradas após reabrir SQLite', async t => {
+  // Close the active SQLite handle before setup's cleanup removes the directory on Windows.
+  let active: Store | undefined;
+  t.after(() => active?.close());
+  const s = await setup(t), root = join(s.root,'proj'), path = join(s.root,'teste.db');
+  const rules = oneRule + '\nHistórico | history.ts';
+  const db = active = new Store(path);
+  const task = db.update(addTask(db).id,{missionRules:rules,verifier:{rounds:1,dispatch:'done',sessionId:'review',promptId:'prompt',startedAt:Date.now()}});
+  await writeFile(join(root,'isolation.py'),'assert a != b');
+  await writeFile(join(root,'history.ts'),'const x = 1');
+  const mission = prepareMission(db,task,root,runtimeRevision(root))!;
+  saveBook(db,task,mission.book);
+  db.close();
+  active = undefined;
+  const next = active = new Store(path);
+  assert.equal(next.get(task.id).missionRules,rules);
+  const read = ()=>prepareMission(next,next.get(task.id),root,runtimeRevision(root))!;
+  const references = [{path:'@fonte/isolation.py',quote:'assert a != b',pageId:'a'.repeat(64)},
+    {path:'@fonte/history.ts',quote:'const x = 1',pageId:'b'.repeat(64)}, {path:'validacao.txt',quote:'passed',pageId:'c'.repeat(64)}];
+  const checks = [{id:'R1',status:'met' as const,refs:[0]}, {id:'R2',status:'met' as const,refs:[1]}];
+  const vote = {approved:true,checks,references};
+  verifyMatrix(read(),vote);
+  assert.throws(()=>verifyMatrix(read(),{...vote,checks:[]}));
+  assert.throws(()=>verifyMatrix(read(),{...vote,checks:[checks[0],checks[0]]}));
+  assert.throws(()=>verifyMatrix(read(),{...vote,references:references.slice(0,2)}));
+  assert.throws(()=>verifyMatrix(read(),{...vote,checks:[checks[0],{...checks[1],refs:[0]}]}));
+  const pending = [{...checks[0],status:'gap' as const},checks[1]];
+  for (const expected of [false,false,true]) assert.equal(rememberVote(next,task,read(),pending),expected);
+  await writeFile(join(root,'isolation.py'),'assert a != b\nassert c != d');
+  const changed = read();
+  assert.match(changed.instruction,/R1 .*fontes alteradas/);
+  assert.match(changed.instruction,/R2 .*histórico: met/);
+  assert.match(changed.instruction,/começa em L2/);
+  assert.equal(rememberVote(next,task,changed,pending),false);
+  const other = [checks[0],{...checks[1],status:'gap' as const}];
+  assert.equal(rememberVote(next,task,read(),other),false);
+  assert.equal(rememberVote(next,task,read(),pending),false);
+  assert.equal(rememberVote(next,task,read(),other),true);
+  assert.equal(missionOverview(next,{...task,attempt:task.attempt+1}).history.length,0);
+  assert.equal(missionOverview(next,{...task,validationCommand:'outro'}).history.length,0);
+});
+test('matriz série conserva saídas separadas e interrompe no primeiro erro',async t=>{
+  const s=await setup(t), action = (cmd:string) => validateSeries(cmd,s.root,new AbortController().signal);
+  const run=await action((twoCommands+'\nnode -e "process.exit(6)"\nnode -e "console.log(9999)"').replaceAll('\n','\r\n'));
+  assert.equal(run.ok,false);
+  assert.equal(run.exitCode,6);
+  assert.match(run.output,/654321[\s\S]*321654[\s\S]*3\/4/);
+  assert.doesNotMatch(run.output,/9999/);
+  assert.equal((await action('@checks-v1\n\nnode -e "console.log(9)"')).ok,false);
+  assert.equal((await validateSeries(twoCommands,s.root,AbortSignal.abort())).ok,false);
+});
+import { MissionPanel, museRules } from '../src/mission-panel';
+test('matriz do Muse tem seis critérios e só habilita edição na pausa',async t=>{
+  const s=await setup(t),task=addTask(s.store);
+  assert.equal(parseRules(museRules,task).items.length,6);
+  const html=renderToStaticMarkup(createElement(MissionPanel,{task,load:async()=>({history:[]}),save:async()=>{}}));
+  assert.match(html,/Modelo Muse/);
+  assert.match(html,/textarea[^>]*disabled/);
+});
+test('matriz limita cobrança só de evidência com fontes estáveis e preserva o veto',async t=>{
+  const s=await pausaInvalida(t,{validationCommand:'node -e "console.log(12345)"'});
+  const task=s.task(),id=task.id;
+  await writeFile(join(s.root,'proj','isolation.py'),'def prova(): pass');
+  await s.scheduler.configureMission(id,oneRule,task.generation!);
+  s.adapter.verifierReply=()=>({latestResult:JSON.stringify({approved:false,justification:'Falta trecho',gaps:['Falta trecho'],
+    checks:[{id:'R1',status:'evidence',refs:[]}],references:[]})});
+  await phase(s,id,'continue');
+  await waitFor('reparo com matriz',()=>s.adapter.continued.length===1);
+  assert.match(s.adapter.continued[0].text,/R1 evidence/);
+  assert.match(s.adapter.continued[0].text,/Não gere relatórios/);
+  await writeFile(join(s.root,'proj','relatorio.md'),'outra prova indireta');
+  s.adapter.snapshot=finished('a2');
+  await s.scheduler.tick();
+  await waitFor('trava de repetição',()=>s.task().status==='paused');
+  assert.equal(s.task().resume?.pauseCode,'mission_evidence');
+  assert.equal(s.task().verifier?.verdict,'rejected');
+  assert.equal(s.adapter.continued.length,1);
+});
+test('matriz recupera prova de isolamento após alteração só na continuidade e pede decisão na mesma sessão',async t=>{
+  const s=await pausaInvalida(t,{validationCommand:'node -e "console.log(8675309)"'});
+  const task=s.task(),id=task.id, root=join(s.root,'proj');
+  await writeFile(join(root,'isolation.py'),'def prova():\n    assert left != right');
+  await writeFile(join(root,'continuity.py'),'def proximo(): pass');
+  await s.scheduler.configureMission(id,oneRule+'\nContinuidade | continuity.py#proximo',task.generation!);
+  const sessions:string[]=[];
+  s.adapter.verifierReply=()=>{
+    const {text,sessionId}=s.adapter.sent.at(-1)!;
+    sessions.push(sessionId);
+    const turn=sessions.length;
+    const refs=[['@fonte/isolation.py','assert left != right'],['validacao.txt','8675309']];
+    if(turn>1) refs.push(['@fonte/continuity.py','assert previous_id']);
+    const references=refs.map(([path,quote])=>({path,quote,pageId:text.split('\n').find(l=>l.startsWith('--- ')&&l.endsWith(' '+path))?.match(/[0-9a-f]{64}/)?.[0]}));
+    return {latestResult:JSON.stringify({approved:turn===3,justification:'Confira os dois pontos.',gaps:turn===3?[]:['Confira o trecho.'],references,
+      checks:[{id:'R1',status:turn===2?'evidence':'met',refs:turn===2?[]:[0]},{id:'R2',status:turn===1?'gap':'met',refs:turn===1?[]:[2]}]})};
+  };
+  await phase(s,id,'continue');
+  await waitFor('reparo de continuidade',()=>s.adapter.continued.length===1);
+  await writeFile(join(root,'continuity.py'),'def proximo():\n    assert previous_id');
+  s.adapter.snapshot=finished('a2');
+  await s.scheduler.tick();
+  await waitFor('última decisão',()=>['paused','completed'].includes(s.task().status)||s.adapter.continued.length>1);
+  assert.equal(s.task().status,'completed',s.task().reason);
+  assert.equal(sessions.length,3);
+  assert.equal(sessions[1],sessions[2]);
+  assert.equal(s.adapter.continued.length,1);
+  assert.match(s.adapter.sent.at(-1)!.text,/Última rodada de decisão/);
+  assert.match(s.adapter.sent.at(-1)!.text,/R1 .*histórico: met/);
+  assert.match(s.adapter.sent.at(-1)!.text,/R2 .*fontes alteradas/);
+  assert.equal(missionOverview(s.store,s.task()).history.length,2);
+});

@@ -22,6 +22,11 @@ export function ProviderWait({ task, suspend, disabled }: {task: Task; suspend: 
 
 function publicEvent(event: AuditEvent) {
   const message = event.message;
+  if (/^Revisor · rodada \d+ · \d+ novas · \d+ reenviadas · \d+ pendentes obrigatórias\.$/.test(message)
+    || /^Pedido do revisor · \d+ novas · \d+ já entregues · \d+ fora do índice\.$/.test(message)
+    || ["Revisor avançou no índice de evidências.", "Leituras repetidas. Solicitando parecer final.",
+      "Limite de rodadas atingido. Solicitando parecer final.", "O revisor pediu novas páginas na rodada final."].includes(message))
+    return message;
   if (/^Revisor: \d+ páginas enviadas, \d+ pendentes\.$/.test(message)) return message;
   if (/^Verificador reprovou/.test(message)) return "Revisor vetou a entrega";
   if (/^Verificador aprovou/.test(message)) return "Revisor aprovou a entrega";

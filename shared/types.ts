@@ -139,6 +139,7 @@ export interface RuntimePolicy {
 }
 
 export interface Task {
+  missionRules?: string;
   runtimePolicy?: RuntimePolicy | null;
   evidenceExclusions?: string[];
   maxEvidenceCollections?: number;

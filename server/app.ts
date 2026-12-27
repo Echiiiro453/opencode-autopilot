@@ -1,3 +1,4 @@
+import { missionOverview } from "./mission";
 import express from "express";
 import packageInfo from "../package.json" with { type: "json" };
 import { existsSync } from "node:fs";
@@ -168,6 +169,7 @@ function publicTask(task: Task): Task {
   const view: Task = {
     ...task,
     title: redact(task.title), objective: redact(task.objective),
+    missionRules: clean(task.missionRules),
     instructionsMarkdown: clean(task.instructionsMarkdown),
     sessionContext: clean(task.sessionContext),
     previousTaskContext: clean(task.previousTaskContext),
@@ -405,6 +407,15 @@ export function createApp(store: Store, scheduler: Scheduler) {
       // Never echo upstream errors: they can carry credentials or settings.
       res.status(502).json({ error: "Não foi possível consultar modelos e agentes no OpenCode." });
     }
+  });
+  app.get("/api/tasks/:id/mission", (req, res) => {
+    res.json(missionOverview(store, store.get(req.params.id)));
+  });
+  app.post("/api/tasks/:id/mission", async (req, res) => {
+    const input = z.object({ rules: z.string().trim().max(6000), expectedGeneration: z.number().int().nonnegative(),
+      confirm: z.literal(true) }).strict().parse(req.body);
+    await scheduler.configureMission(req.params.id, input.rules, input.expectedGeneration);
+    res.json({ ok: true });
   });
   app.get("/api/tasks/:id/session", async (req, res) => {
     const task = store.get(req.params.id);

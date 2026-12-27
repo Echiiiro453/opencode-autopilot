@@ -61,3 +61,25 @@ test("D01/D04/D07 | ZIP legível offline, allowlist protege campos privados e ma
     assert.equal(createHash("sha256").update(content).digest("hex"), descriptor.sha256);
   }
 });
+
+test('L7 ZIP inclui estatística de páginas, separa consumo do painel e descarta campos livres', async () => {
+  const marker = 'CONTEUDO_PRIVADO_DO_REVISOR';
+  const task = { id:'id-local', status:'paused', mode:'opencode', autonomy:'full', attempt:221, cycles:38,
+    tokens:120, spentTokens:250, costUsd:0, updatedAt:1800000000000,
+    verifierUsage:{tokens:30,costUsd:0} } as Task;
+  const pages = { sent:32, novel:2, pending:0, requested:3, freshRequests:2, repeated:1,
+    decision:'request' as const, final:false, raw:marker };
+  const bytes = await buildDebugArchive(task, [], [{seq:1,at:task.updatedAt,data:{
+    operation:'parse_reply',result:'ok',pages,round:49,attempt:221,cycle:38,
+  }}],{scope:'task',includeService:false},{appVersion:'0.1',nodeVersion:'v24',platform:'test'});
+  const files = await unzip(bytes.bytes);
+  const stats = JSON.parse(files.get('review/pages.jsonl')!.toString('utf8'));
+  assert.equal(stats.resent,30);
+  assert.equal(stats.review,'R49');
+  assert.equal(stats.freshRequests,2);
+  const usage = JSON.parse(files.get('usage.json')!.toString('utf8'));
+  assert.equal(usage.reported.tokens,120);
+  assert.equal(usage.panelTotals.tokens,370);
+  assert.equal(usage.verifier.tokens,30);
+  for (const file of files.values()) assert.ok(!file.toString('utf8').includes(marker));
+});

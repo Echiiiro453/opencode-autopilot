@@ -8,6 +8,7 @@ import {
   ListTodo, LoaderCircle, MessageSquare, Pause, Play, Plus, Radio, RefreshCw, Search, Settings2, ShieldAlert, ShieldCheck,
   Square, Terminal, User, Wallet, X, Zap,
 } from "lucide-react";
+import { MissionPanel } from "./mission-panel";
 import { ProviderWait, TaskActivity } from "./task-activity";
 import type { AgentOption, AuditEvent, DiffView, ModelOption, OpenCodeOptions, PermissionView, RuntimePolicy, SessionMessageView, Snapshot, Task, TaskLimits, TaskSessionDetail, TaskStatus } from "../shared/types";
 import { SESSION_EXPORT_MAX_BYTES, SESSION_EXPORT_SIZE_ERROR, type ParsedSessionExport } from "../shared/session-export";
@@ -673,9 +674,10 @@ function CreateTask({ root, allowAny, mode, onClose, onCreated }: { root: string
   </Dialog>;
 }
 
-type TabId = "result" | "chat" | "changes" | "permissions";
+type TabId = "mission" | "result" | "chat" | "changes" | "permissions";
 const tabs: { id: TabId; label: string; icon: typeof FileText }[] = [
   { id: "result", label: "Resultado", icon: FileText }, { id: "chat", label: "Conversa", icon: MessageSquare },
+  { id: "mission", label: "Progresso", icon: ListTodo },
   { id: "changes", label: "Alterações", icon: FileDiff }, { id: "permissions", label: "Autorizações", icon: ShieldAlert },
 ];
 
@@ -777,7 +779,7 @@ function TaskDetail({ task, events, onClose, busy, onAction }: { task: Task; eve
   const tabButtons = useRef<Record<string, HTMLButtonElement | null>>({});
   const refresh = () => setRefreshKey(key => key + 1);
   const pending = (session?.permissions ?? []).filter(request => !handled[request.id]);
-  const counts: Record<TabId, number> = { result: 0, chat: session?.messages.length ?? 0, changes: session?.diffs.length ?? 0, permissions: pending.length };
+  const counts: Record<TabId, number> = { mission: 0, result: 0, chat: session?.messages.length ?? 0, changes: session?.diffs.length ?? 0, permissions: pending.length };
   const automatic = isActive(task) || pending.length > 0;
   const messages = session ? [...session.messages].sort((a, b) => a.createdAt - b.createdAt) : [];
   const fullResume = task.autonomy !== "supervised" && task.mode === "opencode";
@@ -1094,6 +1096,12 @@ function TaskDetail({ task, events, onClose, busy, onAction }: { task: Task; eve
       <h3>Validação</h3><pre>{task.validationCommand ? `$ ${task.validationCommand}\n\n${task.validationOutput || "Ainda não executada."}` : task.autonomy === "supervised" ? "Nenhum comando determinístico configurado." : "Nenhum comando configurado: na autonomia total o teste do projeto é descoberto ao concluir."}</pre>
       </>}
     </div>
+    <div role="tabpanel" id={`${ids}-panel-mission`} aria-labelledby={`${ids}-tab-mission`} tabIndex={0} className="tab-panel" hidden={tab !== "mission"}>
+      {tab === "mission" && <MissionPanel key={task.id} task={task} load={get} save={async (rules,expectedGeneration)=>{
+        await post("/api/tasks/"+encodeURIComponent(task.id)+"/mission",{rules,expectedGeneration,confirm:true});
+        await refreshResumePlan();
+      }} />}
+    </div>
     <div role="tabpanel" id={`${ids}-panel-chat`} aria-labelledby={`${ids}-tab-chat`} tabIndex={0} className="tab-panel" hidden={tab !== "chat"}>{tab === "chat" && <TaskActivity task={task} events={events} session={session} />}{tab === "chat" && (session ? <>
       {session.messagesTruncated && <div className="notice" role="status">Conversa longa: mostrando apenas as mensagens públicas mais recentes.</div>}
       {messages.length
@@ -1165,7 +1173,7 @@ function TaskDetail({ task, events, onClose, busy, onAction }: { task: Task; eve
     {validationDialogOpen && <Dialog onClose={() => { if (!resumeBusy) setValidationDialogOpen(false); }} busy={resumeBusy} label={validationLabel}>
       <div className="modal-heading"><div><span className="eyebrow">RETOMADA POR FASE</span><h2 id={validationLabel}>Configurar validação</h2><p>Defina o comando determinístico usado para provar a conclusão desta tarefa pausada.</p></div><button type="button" className="icon-button" aria-label="Fechar" disabled={resumeBusy} onClick={() => setValidationDialogOpen(false)}><X size={20} /></button></div>
       <form onSubmit={saveValidation}>
-        <label>Comando de validação<input data-autofocus value={validationCommand} onChange={event => { setValidationCommand(event.target.value); setResumeDialogError(""); }} placeholder="Ex.: npm test" maxLength={2000} disabled={resumeBusy} /></label>
+        <label>Comando de validação<textarea rows={7} data-autofocus value={validationCommand} onChange={event => { setValidationCommand(event.target.value); setResumeDialogError(""); }} placeholder="Ex.: npm test" maxLength={2000} disabled={resumeBusy} /><small>Para vários comandos, escreva @checks-v1 na primeira linha e um comando autorizado por linha, até 10. A sequência para no primeiro erro.</small></label>
         <p className="form-hint">Alterar o comando invalida as provas de validação antigas: elas não serão reaproveitadas para concluir a tarefa. Esta mudança exige autorização explícita do operador — ao salvar, você autoriza o novo comando e a prévia de retomada será recalculada.</p>
         {resumeDialogError && <div className="notice error" role="alert">{resumeDialogError}</div>}
         <div className="modal-footer"><button type="button" className="button secondary" disabled={resumeBusy} onClick={() => setValidationDialogOpen(false)}>Voltar</button><button className="button primary" disabled={resumeBusy || !validationCommand.trim()}>{resumeBusy ? <LoaderCircle size={16} className="spin" /> : <Check size={16} />}{resumeBusy ? "Salvando…" : "Salvar validação"}</button></div>

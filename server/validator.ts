@@ -123,3 +123,34 @@ export function validate(command: string, cwd: string, signal: AbortSignal, pars
     });
   });
 }
+
+// Explicit operator input only. Never interpret text from the executor as commands.
+export async function validateSeries(command: string, cwd: string, signal: AbortSignal): Promise<ValidationResult> {
+  if (!command.trimStart().startsWith("@checks-v1")) return validate(command, cwd, signal);
+  const [marker, ...commands] = command.trim().split(/\r?\n/);
+  if (marker !== "@checks-v1" || !commands.length || commands.length > 10 || command.length > 2000
+    || commands.some(s => !s.trim() || s.includes("\r") || s.trim().startsWith("@checks-v1")))
+    return { ok:false, exitCode:null, output:"Lista de validação inválida. Use de 1 a 10 linhas após @checks-v1." };
+  const started = Date.now();
+  const reports: string[] = [];
+  const cases: TestCase[] = [];
+  let casesTruncated = false, size = 0;
+  for (const [i, cmd] of commands.entries()) {
+    if (signal.aborted) return {ok:false, exitCode:null, output:reports.join("\n") + "\nInterrompido."};
+    const result = await validate(cmd, cwd, signal);
+    const status = /^\s*git\s+status\s+--short\s*$/i.test(cmd);
+    const output = status ? "Linhas de estado observadas (nomes omitidos) " +
+      Math.max(0,result.output.trim().split(/\r?\n/).filter(Boolean).length - 1) : result.output;
+    reports.push("[" + (i+1) + "/" + commands.length + "] saída " + (result.exitCode ?? "indefinida")
+      + " · " + result.durationMs + " ms\n" + (output.length > 1150 ? "[trecho final] " : "") + output.slice(-1150));
+    casesTruncated ||= !!result.casesTruncated;
+    for (const item of status ? [] : result.cases ?? []) {
+      if (cases.length >= 4000 || (size += item.name.length) > 128000) { casesTruncated = true; break; }
+      cases.push(item);
+    }
+    if (!result.ok || signal.aborted || i === commands.length-1)
+      return {ok:result.ok && !signal.aborted, exitCode:result.exitCode, durationMs:Date.now()-started,
+        output:reports.join("\n"), cases, casesTruncated};
+  }
+  throw new Error("Lista de validação vazia.");
+}

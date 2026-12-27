@@ -12,7 +12,8 @@ import { citedPage, contextLimit, recoverPageRequest, requestProgress } from "./
 import { completionSignal, filterPublicDiffs, reviewDiffs } from "./opencode-public";
 import type { Adapter, SessionSnapshot } from "./adapter";
 import { Store, type DiagnosticEvent, type NewTask } from "./store";
-import { validate, type ValidationResult } from "./validator";
+import { prepareMission, saveBook, rememberVote } from "./mission";
+import { validateSeries, type ValidationResult } from "./validator";
 import { resolveWorkspace } from "./workspace";
 import type { Mode, RevalidationRecurrence, ResumePhase, Task, TaskLimits, TaskSelection, ValidationExecution, ValidationSummaryView } from "../shared/types";
 import { selectionEditSchema, type SelectionEdit } from "./selection";
@@ -223,7 +224,7 @@ export class Scheduler {
     const checkCurrent = () => {
       const current = this.store.get(id);
       if (this.stopping || current.stopRequested || current.status !== task.status || current.sessionId !== task.sessionId
-        || current.instructionsReady !== task.instructionsReady || current.attempt !== task.attempt || current.cycles !== task.cycles) {
+        || current.missionRules !== task.missionRules || current.instructionsReady !== task.instructionsReady || current.attempt !== task.attempt || current.cycles !== task.cycles) {
         throw new HttpError(409, "A tarefa mudou durante a alteração da seleção.");
       }
     };
@@ -243,6 +244,8 @@ export class Scheduler {
       }
       const model = input.model ?? undefined, agent = input.agent ?? undefined;
       const verifierModel = input.verifierModel ?? undefined;
+      if (task.missionRules && !verifierModel)
+        throw new HttpError(409, "Desative a matriz na aba Progresso antes de remover o revisor.");
       const subagents = [...new Set(input.subagents)], subagentModels = input.subagentModels ?? [];
       const merged: TaskSelection = { model, agent, verifierModel, subagents, subagentModels, maxParallelSubagents: input.maxParallelSubagents };
       try {
@@ -386,7 +389,7 @@ export class Scheduler {
       const hasPreviousBatch = current.instructionsQueue?.some(entry => entry.status === "completed");
       this.store.transaction(() => {
         this.store.update(task.id, {
-          status: "running", instructionsReady: false, recoverable: false, verifier: undefined,
+          status: "running", instructionsReady: false, recoverable: false, verifier: undefined, missionRules: undefined,
           instructionsQueue: current.instructionsQueue!.map(entry => entry.id === item.id
             ? { ...entry, status: "running", startedAt: Date.now() } : entry),
           ...(!hasPreviousBatch ? { initialResult: current.result, initialValidationOutput: current.validationOutput } : {}),
@@ -1499,6 +1502,49 @@ export class Scheduler {
     });
   }
 
+  async configureMission(id: string, rules: string, expectedGeneration: number) {
+    const check = () => {
+      const task = this.store.get(id);
+      if (task.status !== "paused" || task.stopRequested || task.mode !== "opencode" || task.mode !== this.mode
+        || task.generation !== expectedGeneration || task.providerWait || this.stopping || this.phaseBusy
+        || task.dispatch !== "sent" || task.instructionDispatch === "prepared"
+        || this.validations.has(id) || this.validationJobs.has(id) || task.confirmationPending
+        || (["sending","sent"].includes(task.verifier?.dispatch ?? "")
+          && task.resume?.pauseCode !== "verifier_interrupted"))
+        throw new HttpError(409, "Aguarde uma pausa estável e atualize a tarefa. Confira se há um envio pendente.");
+      if (rules && (!task.verifierModel || !task.validationCommand.trim()))
+        throw new HttpError(409, "Configure o revisor e o comando de validação antes de ativar a matriz.");
+      return task;
+    };
+    const before = check();
+    const root = await resolveWorkspace(this.workspaceRoot, before.workspace, this.allowAnyWorkspace);
+    this.store.transaction(() => {
+      const current = check();
+      if ((current.missionRules ?? "") === rules) return;
+      const candidate = { ...current, missionRules: rules || undefined, validationOutput: "" };
+      this.store.db.prepare("DELETE FROM mission_books WHERE task_id=?").run(id);
+      if (rules) {
+        try {
+          const mission = prepareMission(this.store, candidate, root, runtimeRevision(root, candidate.runtimePolicy));
+          if (!mission) throw new Error();
+          saveBook(this.store, candidate, mission.book);
+        } catch (err) {
+          if (err instanceof HttpError) throw err;
+          throw new HttpError(400, "Confira as fontes e as permissões do projeto.");
+        }
+      }
+      this.store.update(id, {
+        missionRules: candidate.missionRules, validationOutput: "", recoverable: false,
+        reason: "Configuração de progresso alterada. Confira a prévia de retomada.",
+        verifier: undefined, verifierPageQueue: [], verifierDeliveredPageIds: [], verifierDeliveredPages: [],
+        verifierRequiredPageIds: [], verifierIndexOffset: 0, verifierContextRevision: undefined,
+        verifierDispatchContextHash: undefined, verifierIndexComplete: false, verifierEvidenceBlocked: false,
+        resume: buildCheckpoint(candidate, "verification", "validation_configured"),
+      });
+      this.store.event(id, "Matriz de revisão " + (rules ? "configurada" : "desativada") + ". Nova validação necessária.");
+    });
+  }
+
   /** D3: operator-configured validation command on a paused task. */
   configureValidation(id: string, command: string) {
     const task = this.store.get(id);
@@ -1767,7 +1813,15 @@ export class Scheduler {
       };
       activeOperation = "session_detail";
       const detail = this.adapter.sessionDetail ? await retryRead("session_detail", () => this.adapter.sessionDetail!(task)) : undefined;
+      let mission: ReturnType<typeof prepareMission>;
+      try {
+        if (task.missionRules && !task.validationCommand) throw new Error();
+        mission = prepareMission(this.store, task, workspace, {hash:baseHash, files:inventory});
+      } catch {
+        return pause("Confira a validação e as fontes autorizadas na aba Progresso. A revisão foi suspensa.", "mission_sources");
+      }
       const bundle: VerifierBundle = {
+        mission,
         objective: objective(task), instructions: task.instructionsMarkdown ?? "", result: task.result,
         validationCommand: task.validationCommand, validationOutput: task.validationOutput,
         validationSummary: summary,
@@ -1811,9 +1865,10 @@ export class Scheduler {
           this.store.recordDiagnostic(id, { operation: "build_evidence", result: "ok", phase: "verification",
             attempt: task.attempt, cycle: task.cycles, detailCount: delivery.pages.length });
           activeOperation = "build_prompt";
-          prompt = buildVerifierPrompt(bundle, delivery);
-          if (guidance) prompt += "\n" + ({
-            final: "Última rodada de decisão. Não solicite páginas. Emita um parecer válido com as provas presentes, sem dispensas.",
+          prompt = buildVerifierPrompt(bundle, delivery, finalRound);
+          if (mission && finalRound) prompt += "\nConfira novamente em @fonte os requisitos antes comprovados. Reprove se o material atual não os demonstrar.";
+          if (mission && guidance === "citation") prompt += "\nInclua checks para todos os requisitos. Cada met exige um índice de citação literal de sua própria @fonte e aprovação exige citação da validação.";
+          if (guidance && guidance !== "final") prompt += "\n" + ({
             page: "Pedido inválido. Use apenas IDs do índice atual ou emita parecer.",
             citation: "Referência inválida. Copie path e pageId do mesmo cabeçalho e um trecho literal da página entregue.",
             format: "Formato inválido. Responda apenas com o objeto JSON do protocolo, sem Markdown.",
@@ -1868,7 +1923,9 @@ export class Scheduler {
           }
           check();
           this.store.update(id, { verifier: { ...state, dispatch: "sent" } });
-          this.store.event(id, `Revisor: ${delivery.pages.length} páginas enviadas, ${delivery.counts.pending} pendentes.`);
+          const known = new Set(task.verifierDeliveredPageIds ?? []);
+          const fresh = delivery.pages.filter(p => !known.has(p.id)).length;
+          this.store.event(id, `Revisor · rodada ${task.verifier!.rounds} · ${fresh} novas · ${delivery.pages.length - fresh} reenviadas · ${delivery.counts.pending} pendentes obrigatórias.`);
         }
         sessionMode = "continue";
         activeOperation = "poll_session";
@@ -1934,9 +1991,21 @@ export class Scheduler {
           }
         }
         needsPages ??= recoveredPages;
+        const knownBefore = new Set(afterPoll.verifierDeliveredPageIds ?? []);
+        const novel = delivery.pages.filter(p => !knownBefore.has(p.id)).length;
+        const indexed = new Set(delivery.available.map(p => p.id));
+        const knownDelivered = new Set(this.store.get(id).verifierDeliveredPageIds ?? []);
+        const distinct = [...new Set(needsPages ?? [])];
+        const freshRequests = distinct.filter(pageId => indexed.has(pageId) && !knownDelivered.has(pageId)).length;
+        const repeated = distinct.filter(pageId => knownDelivered.has(pageId)).length;
+        const cursor = distinct.length === 1 && distinct[0] === delivery.nextIndex;
+        const decision = needsPages ? cursor ? "cursor" : "request"
+          : verdict ? verdict.approved ? "approved" : "rejected" : "invalid";
         this.store.recordDiagnostic(id, { operation: "parse_reply", result: verdict || needsPages ? "ok" : "error",
           cause: verdict || needsPages ? undefined : "invalid_contract", phase: "verification",
-          attempt: task.attempt, cycle: task.cycles, round: progress.rounds + 1 });
+          attempt: task.attempt, cycle: task.cycles, round: task.verifier!.rounds,
+          pages: { decision, final: finalRound, sent: delivery.pages.length, novel,
+            pending: delivery.counts.pending, requested: distinct.length, freshRequests, repeated } });
         const current = check();
         if (task.validationCommand && !this.validationProofValid(current))
           throw new InventoryFailure("Prova incompatível durante a revisão; valide novamente.", "workspace_read_error");
@@ -1955,7 +2024,7 @@ export class Scheduler {
           : "Validação preservada. Nenhum arquivo da entrega mudou durante a revisão.";
         this.store.recordDiagnostic(id, { operation: "compare_workspace", result: final.hash === baseHash ? "ok" : "error",
           cause: final.hash === baseHash ? undefined : "workspace_changed", phase: "verification",
-          attempt: task.attempt, cycle: task.cycles, round: progress.rounds });
+          attempt: task.attempt, cycle: task.cycles, round: task.verifier!.rounds });
         if (current.lastValidation && task.validationCommand) {
           this.store.update(id, { lastValidation: { ...current.lastValidation, reviewComparison: `C→D: ${comparison}${activity}` } });
         }
@@ -1967,16 +2036,21 @@ export class Scheduler {
         if (activity) this.store.event(id, comparison + activity);
         if (needsPages) {
           if (finalRound) return pause("O revisor pediu novas páginas na rodada final.", "verifier_no_progress");
+          this.store.event(id, cursor ? "Revisor avançou no índice de evidências."
+            : `Pedido do revisor · ${freshRequests} novas · ${repeated} já entregues · ${distinct.length - freshRequests - repeated} fora do índice.`);
           let nextGuidance: "context" | "final" | "page" = "context";
           try {
-            const knownDelivered = new Set(this.store.get(id).verifierDeliveredPageIds ?? []);
             const progressDelivery = { ...delivery, pages: [...delivery.pages,
               ...[...knownDelivered].filter(pageId => !delivery.pages.some(page => page.id === pageId))
                 .map(pageId => ({ id: pageId } as typeof delivery.pages[number]))] };
             const next = requestProgress(needsPages, progressDelivery, progress, task.maxEvidenceCollections);
             if (next.pause) {
-              if (manual || !this.full(current) || next.noGain < (task.maxEvidenceCollections || 2))
-                return pause(contextLimit, "verifier_no_progress");
+              // requestProgress enforces two independent bounds. A seventh request can
+              // contain new evidence. Never classify this as repeated reading by default.
+              const stalled = next.noGain >= (task.maxEvidenceCollections || 2);
+              if (manual || !this.full(current))
+                return stalled ? pause(contextLimit, "verifier_no_progress")
+                  : pause("Limite de rodadas de leitura atingido na revisão avulsa.", "verifier_round_limit");
               nextGuidance = "final";
             }
             progress = next;
@@ -1986,6 +2060,16 @@ export class Scheduler {
               const queued = queueBefore.slice(currentBatch.length);
               const mergedQueue = [...new Set([...queued, ...pending])];
               if (mergedQueue.length > 120) return pause("Fila de páginas excedeu o teto seguro de 120 IDs recuperáveis.", "verifier_page_queue_limit");
+              if (nextGuidance === "final") {
+                // The final decision may carry one ordinary batch. Refuse a partial
+                // decision with outstanding requests, including oversized recovery.
+                if (mergedQueue.length > 12)
+                  return pause("O lote final excede 12 páginas. Revisão pausada sem descartar provas obrigatórias.", "verifier_round_limit");
+                const stalled = next.noGain >= (task.maxEvidenceCollections || 2);
+                this.store.event(id, stalled
+                  ? "Leituras repetidas. Solicitando parecer final."
+                  : "Limite de rodadas atingido. Solicitando parecer final.");
+              }
               this.store.update(id, { verifierPageQueue: mergedQueue, verifierIndexOffset: 0 });
               bundle.needsPages = undefined;
             } else {
@@ -2010,9 +2094,23 @@ export class Scheduler {
           sessionMode = "continue";
           continue;
         }
+        // One last read in the same review if the model lost a previously
+        // demonstrated item. Never suppress a concrete gap or skip validation.
+        if (mission && verdict && !verdict.approved && !manual && !finalRound && this.full(current)
+          && delivery.counts.pending === 0 && !verdict.checks?.some(c => c.status === "gap")
+          && verdict.checks?.some(c => c.status === "evidence" && mission.book.history.at(-1)?.rows.some(
+            (r,i) => r.id === c.id && r.status === "met" && r.binding === mission.bindings[i]))) {
+          this.store.event(id, "Prova já vista em fonte estável. Conferindo as citações uma última vez na mesma revisão.");
+          task = this.prepareVerifier(current, current.validationOutput, false, manual,
+            { invalid, transport: transportErrors, collections: progress.noGain, collectionRounds: progress.rounds }, "continue", "final");
+          sessionMode = "continue";
+          continue;
+        }
         const outcome = verdict ? verdict.approved ? "approved" : "rejected" : "invalid";
         const explanation = verdict ? redact(verdict.justification) : invalidReason;
+        let stalled = false;
         const settled = this.store.transaction(() => {
+          if (mission && verdict?.checks) stalled = rememberVote(this.store, current, mission, verdict.checks);
           const updated = this.store.update(id, {
             verifierPageQueue: [], verifierIndexOffset: 0,
             ...(verdict ? { providerFailures: 0 } : {}),
@@ -2040,6 +2138,13 @@ export class Scheduler {
           continue;
         }
         if (verdict.approved) return;
+        if (stalled && !manual && this.full(current))
+          return pause("Requisitos repetidos sem mudança nas fontes selecionadas. Confira os trechos e os comandos em Progresso.", "mission_loop");
+        if (mission && !manual && this.full(current) && verdict.checks?.some(r => r.status === "evidence")
+            && !verdict.checks.some(r => r.status === "gap")
+            && mission.book.history.at(-1)?.evidence === mission.evidence
+            && mission.book.history.at(-1)?.rows.every(r => r.status !== "gap"))
+          return pause("Faltam provas após nova tentativa. Confira os termos e a validação em Progresso. " + explanation.slice(0,500), "mission_evidence");
         clearTimeout(this.validationTimers.get(id));
         this.validations.delete(id);
         this.store.update(id, { instructionAwaitingActivity: true });
@@ -2057,6 +2162,11 @@ export class Scheduler {
           return pause("Verificador reprovou a entrega. O reparo exige autorização explícita; use a ação de continuar quando decidir.", "verifier_rejected_manual");
         }
         const sent = await this.sendCycle(settled, "reparo após reprovação do verificador", redact([
+          ...(mission ? [
+            "Matriz da tarefa. Preserve o que foi resolvido. Não gere relatórios sucessivos, hashes autorreferentes nem alterações cosméticas para entrar no diff.",
+            "Para evidence, procure a prova nas fontes indicadas e só altere testes ou código se identificar lacuna real. Se faltar acesso ou comando, descreva exatamente o bloqueio.",
+            ...mission.items.map(item => item.id + " " + verdict.checks?.find(r => r.id === item.id)?.status + " · " + item.title + " · " + item.paths.join(", ")),
+          ] : []),
           "Pendências do verificador:", ...[explanation, ...verdict.gaps].map((gap, i) => `${i + 1}. ${gap}`),
           `Mudanças na revisão ${citationRevision}: ${changes.slice(0, 3000) || "sem patches disponíveis"}${changes.length > 3000 ? " [truncado]" : ""}`,
           `Referências: ${refs.join(", ") || delivery.pages.slice(0, 8).map(p => `${p.path} #${p.id}`).join(", ")}`,
@@ -2149,7 +2259,7 @@ export class Scheduler {
         : "Validação solicitada: executando o comando de validação autorizado.");
     });
     this.armValidationTimeout(manual ? this.store.get(task.id) : task, controller);
-    const job = validate(task.validationCommand, workspace, controller.signal).then(async result => {
+    const job = validateSeries(task.validationCommand, workspace, controller.signal).then(async result => {
       const { output: _output, ...summary } = result;
       clearTimeout(this.validationTimers.get(task.id));
       this.validationTimers.delete(task.id);

@@ -106,16 +106,66 @@ function excerpt(lines: string[], anchors: string[], changed: number, cap: numbe
       emitted.add(n); pieces.push(line); size += line.length + 1;
     }
   }
-  return {body: pieces.join("\n"), missing};
+  return {body: pieces.join("\n"), missing, emitted};
 }
 
-export function prepareMission(store: Store, task: Task, root: string, inventory: ProjectRevision): Mission | undefined {
+// Older paused tasks kept the structured vote only in the book. Never infer
+// a defect from free-form prose or carry a decision over to another round.
+export function pendingProof(store: Store, task: Task): string[] {
+  if (!task.missionRules || task.verifier?.verdict !== "rejected") return [];
+  const last = load(store,task)?.history.at(-1);
+  if (!last || last.cycle !== (task.cycles ?? 0) || last.round !== task.verifier.rounds
+    || last.rows.some(r => r.status === "gap")) return [];
+  return last.rows.filter(r=>r.status === "evidence").map(r=>r.id);
+}
+
+// Select other hits, assertions, and the continuation of a clipped function.
+// Only look at redacted lines from the same verified, explicitly allowed file.
+function expand(lines: string[], seen: Set<number>, anchors: string[], titles: string[], limit: number) {
+  const words = [...new Set(titles.join(" ").toLowerCase().match(/[a-z0-9_]{5,}/g) ?? [])].slice(0,32);
+  const terms = anchors.map(s=>s.toLowerCase());
+  const candidates: {index:number; rank:number}[] = [];
+  for (let i=0; i<lines.length; i++) {
+    if (seen.has(i) || !lines[i].trim()) continue;
+    const s=lines[i].toLowerCase();
+    const hit=terms.some(t=>s.includes(t));
+    const test=/^\s*(?:async )?(?:def test_|test\(|it\(|function test)/.test(s);
+    const assertion=/\b(assert\w*|expect|should)\b/.test(s);
+    const rank=(hit?8:0)+(test?4:0)+(assertion?2:0)+(seen.has(i-1)?3:0)
+      +(words.some(w=>s.includes(w))?3:0);
+    if (rank) candidates.push({index:i,rank});
+  }
+  candidates.sort((a,b)=>b.rank-a.rank || a.index-b.index);
+  const out:string[]=[];
+  let room=limit;
+  for (const {index} of candidates.slice(0,512)) {
+    if (room < 120) break;
+    if (seen.has(index)) continue;
+    const start=Math.max(0,index-4);
+    let contiguous=false, used=0;
+    for (let n=start;n<lines.length && n<index+60;n++) {
+      if (seen.has(n)) { contiguous=false; continue; }
+      const line=lines[n].length>700 ? lines[n].slice(0,700)+" […]" : lines[n];
+      const piece=(contiguous ? "" : "[… L"+(n+1)+" …]\n")+line+"\n";
+      if (piece.length>room || used+piece.length>3200) break;
+      out.push(piece);
+      seen.add(n); contiguous=true; room-=piece.length; used+=piece.length;
+    }
+  }
+  return out.join("").trim();
+}
+
+export function prepareMission(store: Store, task: Task, root: string, inventory: ProjectRevision,
+  focusIds: string[] = task.verifier?.evidenceFocus ?? []): Mission | undefined {
   if (!task.missionRules) return;
   const { items, files } = parseRules(task.missionRules, task);
   const saved = load(store, task);
   const book: Book = saved ?? { key: key(task), started: Date.now(), base: [], history: [] };
   const read = changeSet(undefined, inventory, root).read;
   const sources: Material[] = [];
+  const focusItems = items.filter(item => focusIds.includes(item.id));
+  const focusPaths = new Set(focusItems.flatMap(item=>item.paths));
+  const extraLimit = Math.min(12000, Math.floor(48000 / Math.max(1,focusPaths.size)));
   const cumulative: string[] = [];
   const cap = Math.min(12000, Math.floor(78000 / files.length));
   let bytes = 0;
@@ -146,11 +196,16 @@ export function prepareMission(store: Store, task: Task, root: string, inventory
         }
       }
     }
-    const { body, missing } = excerpt(lines,anchors,focus,cap);
+    const { body, missing, emitted } = excerpt(lines,anchors,focus,cap);
     if (!body.trim() || !body.split("\n").some(s=>s.trim() && !s.startsWith("[… L"))) return fail("Trecho de código insuficiente. Confira os termos na aba Progresso.");
     cumulative.push(`${path} · ${change}`);
     sources.push({ path:"@fonte/"+path, body,
       text:`Fonte atual conferida contra o inventário. Recorte parcial de ${path}. Termos ausentes: ${missing.join(", ") || "nenhum"}.\n${body}` });
+    if (focusPaths.has(path)) {
+      const titles = focusItems.filter(i=>i.paths.includes(path)).map(i=>i.title);
+      const extra = expand(lines,emitted,anchors,titles,extraLimit);
+      if (extra) sources.push({path:"@extra/"+path,body:extra,text:extra});
+    }
   }
   const bindings = items.map(item => digest(item.paths.map(path => [path,inventory.files[path].hash])));
   const matrix = items.map((item,i) => {
@@ -162,6 +217,9 @@ export function prepareMission(store: Store, task: Task, root: string, inventory
     "Matriz de revisão. Os estados antigos são pistas. Confira TODAS as exigências atuais, inclusive as do objetivo fora da matriz. Nenhuma aprovação é herdada.",
     "O identificador da revisão é emitido pelo Autopilot. Não exija que um relatório dentro da árvore contenha a identidade da própria árvore. Saídas observadas nesta revisão estão em validacao.txt e casos.txt. Relatos do agente não substituem essas provas.",
     'Em todo parecer inclua também "checks":[{"id":"R1","status":"met","refs":[0]}] com uma entrada por requisito. refs são índices a partir de zero no array references. Use met quando comprovado, gap para defeito concreto, evidence para prova ausente. Cada met exige uma referência literal de código da fonte @fonte correspondente com pageId. Para aprovar, todos met e uma referência à saída da validação. Se houver apenas evidência faltante, especifique trecho ou comando necessário. Não peça outra documentação para substituir uma prova.',
+    ...(focusItems.length ? [
+      "Confira em especial " + focusItems.map(i=>i.id).join(", ") + ". Páginas @extra/ são trechos adicionais da mesma fonte e também valem como citação para o item associado. Use o caminho exato do cabeçalho. Nenhum trecho garante aprovação."
+    ] : []),
     ...matrix, "Comparação cumulativa a partir da ativação da matriz", ...cumulative,
   ].join("\n");
   return {items, sources, instruction, book, bindings, evidence: digest(bindings)};
@@ -179,7 +237,7 @@ export function verifyMatrix(mission: Mission, vote: {
     if (vote.approved && row.status !== "met") throw new Error("Requisito ainda pendente.");
     if (row.status === "met" && !row.refs.some(n => {
       const ref = vote.references[n];
-      return ref.pageId && !/\[… L\d+ …\]|\[REDACTED\]/i.test(ref.quote) && item.paths.some(p=>ref.path==="@fonte/"+p)
+      return ref.pageId && !/\[… L\d+ …\]|\[REDACTED\]/i.test(ref.quote) && item.paths.some(p=>ref.path==="@fonte/"+p || ref.path==="@extra/"+p)
         && ref.quote.trim().length >= 6 && mission.sources.some(s=>s.path===ref.path && s.body.includes(ref.quote));
     })) throw new Error("Falta uma citação de fonte do requisito.");
   }

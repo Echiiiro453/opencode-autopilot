@@ -51,6 +51,7 @@ export function verifierEvidence(bundle: VerifierBundle): Delivery {
     capture.missing("@diffs", "Patches indisponíveis ou projeção incompleta");
   }
   for (const source of bundle.mission?.sources ?? []) {
+    if (source.path.startsWith("@extra/")) continue;
     for (const page of pageStream([{ path: source.path, text: source.text, revision }], 16_000))
       capture.offer(page, true);
   }
@@ -108,6 +109,12 @@ export function verifierEvidence(bundle: VerifierBundle): Delivery {
       continue;
     }
     for (const p of pageStream([{ path: redact(file), text: diff.patch, revision }], patchSize)) capture.offer(p, !p.continuation);
+  }
+  // Keep the patch page sizes and original IDs stable when adding excerpts.
+  for (const source of bundle.mission?.sources ?? []) {
+    if (!source.path.startsWith("@extra/")) continue;
+    for (const page of pageStream([{ path: source.path, text: source.text, revision }], 16_000))
+      capture.offer(page, true);
   }
   return capture.finish();
 }

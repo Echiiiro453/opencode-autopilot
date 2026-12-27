@@ -52,6 +52,13 @@ function eventProjection(events: ExportEvent[]) {
 function reportProjections(reports: ReportEntry[]) {
   const validation = reports.filter((r): r is Extract<ReportEntry, { kind: "validation" }> => r.kind === "validation")
     .map(r => ({ at: utc(r.at), attempt: r.attempt, exitCode: r.result.exitCode ?? null,
+      series: r.result.series && Array.isArray(r.result.series.steps) ? {
+        planned: nonnegativeInt(r.result.series.planned),
+        steps: r.result.series.steps.slice(0,10).map((s,i)=>({
+          position:i+1, ok:typeof s?.ok==="boolean" ? s.ok : null,
+          exitCode:nonnegativeInt(s?.exitCode), durationMs:nonnegativeInt(s?.durationMs),
+        })),
+      } : null,
       durationMs: nonnegativeInt(r.result.durationMs), cases: r.result.cases?.map(c => ({
         status: oneOf(c.status, ["passed", "failed", "skipped", "todo"] as const) ?? "unknown",
       })) ?? [],
@@ -112,6 +119,8 @@ export async function buildDebugArchive(task: Task, reports: ReportEntry[], even
       verdict: oneOf(task.verifier?.verdict, ["approved", "rejected", "invalid", "error"] as const) ?? null,
       startedAt: utc(task.verifier?.startedAt), endedAt: utc(task.verifier?.endedAt),
       evidencePending: task.verifier?.evidence?.pending ?? null,
+      matrixDecision: oneOf(task.verifier?.matrixDecision, ["evidence","gap","other"] as const) ?? null,
+      focusedRequirements: task.verifier?.evidenceFocus?.length ?? null,
     },
     validation: { configured: !!task.validationCommand, exitCode: task.lastValidation?.exitCode ?? null,
       durationMs: null, outputIncluded: false },

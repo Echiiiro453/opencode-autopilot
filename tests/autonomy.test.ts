@@ -2533,6 +2533,8 @@ test('matriz série conserva saídas separadas e interrompe no primeiro erro',as
   const run=await action((twoCommands+'\nnode -e "process.exit(6)"\nnode -e "console.log(9999)"').replaceAll('\n','\r\n'));
   assert.equal(run.ok,false);
   assert.equal(run.exitCode,6);
+  assert.equal(run.series?.planned,4);
+  assert.deepEqual(run.series?.steps.map(step=>step.exitCode),[0,0,6]);
   assert.match(run.output,/654321[\s\S]*321654[\s\S]*3\/4/);
   assert.doesNotMatch(run.output,/9999/);
   assert.equal((await action('@checks-v1\n\nnode -e "console.log(9)"')).ok,false);
@@ -2554,16 +2556,12 @@ test('matriz limita cobrança só de evidência com fontes estáveis e preserva 
   s.adapter.verifierReply=()=>({latestResult:JSON.stringify({approved:false,justification:'Falta trecho',gaps:['Falta trecho'],
     checks:[{id:'R1',status:'evidence',refs:[]}],references:[]})});
   await phase(s,id,'continue');
-  await waitFor('reparo com matriz',()=>s.adapter.continued.length===1);
-  assert.match(s.adapter.continued[0].text,/R1 evidence/);
-  assert.match(s.adapter.continued[0].text,/Não gere relatórios/);
-  await writeFile(join(s.root,'proj','relatorio.md'),'outra prova indireta');
-  s.adapter.snapshot=finished('a2');
-  await s.scheduler.tick();
-  await waitFor('trava de repetição',()=>s.task().status==='paused');
+  await waitFor('pausa sem reparo',()=>s.task().status==='paused'||s.adapter.continued.length>0);
   assert.equal(s.task().resume?.pauseCode,'mission_evidence');
   assert.equal(s.task().verifier?.verdict,'rejected');
-  assert.equal(s.adapter.continued.length,1);
+  assert.equal(s.adapter.continued.length,0);
+  assert.equal((await s.scheduler.resumePlan(id)).recommendation,'verify_only');
+  assert.equal(s.task().verifier?.matrixDecision,'evidence');
 });
 test('matriz recupera prova de isolamento após alteração só na continuidade e pede decisão na mesma sessão',async t=>{
   const s=await pausaInvalida(t,{validationCommand:'node -e "console.log(8675309)"'});
@@ -2596,4 +2594,117 @@ test('matriz recupera prova de isolamento após alteração só na continuidade 
   assert.match(s.adapter.sent.at(-1)!.text,/R1 .*histórico: met/);
   assert.match(s.adapter.sent.at(-1)!.text,/R2 .*fontes alteradas/);
   assert.equal(missionOverview(s.store,s.task()).history.length,2);
+});
+
+async function evidenceFixture(t:TestContext) {
+  const s=await pausaInvalida(t,{validationCommand:twoCommands});
+  const {id,generation}=s.task();
+  const file=join(s.root,'proj','isolation.py');
+  await writeFile(file,'def prova():\n    pass\n'+'# outra linha de contexto\n'.repeat(670)
+    +'def test_prova_final():\n    assert numero_de_entregas == 1\n');
+  await s.scheduler.configureMission(id,oneRule,generation!);
+  return {...s,id,file};
+}
+const pendingOnly=JSON.stringify({approved:false,justification:'Falta uma asserção visível.',
+  gaps:['Verificar a entrega única.'],checks:[{id:'R1',status:'evidence',refs:[]}],references:[]});
+
+test('provas 4971 | retoma veto manual anterior usando matriz SQLite sem repetir validação nem executor',async t=>{
+  const s=await evidenceFixture(t);
+  await phase(s,s.id,'validate_only');
+  await waitFor('validação avulsa',()=>s.task().status==='paused');
+  const execution=s.task().lastValidation!.id;
+  s.adapter.verifierReply=()=>({latestResult:pendingOnly});
+  await phase(s,s.id,'verify_only');
+  await waitFor('veto avulso',()=>s.task().status==='paused');
+  assert.equal(s.task().resume?.pauseCode,'mission_evidence');
+  assert.doesNotMatch(s.adapter.sent.at(-1)!.text,/assert numero_de_entregas/);
+  // Simulate the original paused record without adding new decision metadata.
+  const paused=s.task();
+  s.store.update(s.id,{verifier:{...paused.verifier!,matrixDecision:undefined,evidenceFocus:undefined},
+    resume:{...paused.resume!,pauseCode:'verifier_rejected_manual'}});
+  const plan=await s.scheduler.resumePlan(s.id);
+  assert.equal(plan.recommendation,'verify_only');
+  assert.match(plan.reasons.join(' '),/Faltam provas/);
+  const calls=s.adapter.sent.length;
+  await phase(s,s.id,'continue');
+  await waitFor('prova insuficiente',()=>s.task().status==='paused'||s.adapter.continued.length>0);
+  assert.equal(s.adapter.sent.length,calls+1);
+  assert.match(s.adapter.sent.at(-1)!.text,/@extra\/isolation.py/);
+  assert.match(s.adapter.sent.at(-1)!.text,/assert numero_de_entregas/);
+  assert.equal(s.task().lastValidation!.id,execution);
+  assert.equal(s.adapter.continued.length,0);
+  assert.equal(s.task().status,'paused');
+  assert.equal(s.task().cycles,paused.cycles);
+  assert.equal(s.task().sessionId,paused.sessionId);
+  await writeFile(s.file,'# mudança real na fonte');
+  assert.equal((await s.scheduler.resumePlan(s.id)).recommendation,'validate_only');
+});
+
+test('provas 4971 | amplia uma vez, aceita citação real da nova fonte e termina na mesma revisão',async t=>{
+  const s=await evidenceFixture(t);
+  const calls=s.adapter.sent.length;
+  s.adapter.verifierReply=()=>{
+    if (s.adapter.sent.length===calls+1) return {latestResult:pendingOnly};
+    const {text}=s.adapter.sent.at(-1)!;
+    const references=[['@extra/isolation.py','assert numero_de_entregas == 1'],['validacao.txt','321654']].map(([path,quote])=>({
+      path,quote,pageId:text.split('\n').find(l=>l.startsWith('--- ') && l.endsWith(' '+path))?.match(/[0-9a-f]{64}/)?.[0]}));
+    return {latestResult:JSON.stringify({approved:true,justification:'Prova conferida.',gaps:[],references,
+      checks:[{id:'R1',status:'met',refs:[0]}]})};
+  };
+  await phase(s,s.id,'continue');
+  await waitFor('aprovação ou bloqueio',()=>['completed','paused'].includes(s.task().status)||s.adapter.continued.length>0);
+  assert.equal(s.task().status,'completed',s.task().reason);
+  assert.equal(s.adapter.sent.length,calls+2);
+  assert.equal(s.adapter.sent.at(-1)!.sessionId,s.adapter.sent.at(-2)!.sessionId);
+  assert.equal(s.adapter.continued.length,0);
+});
+
+test('provas 4971 | falta persistente pausa após um complemento, sem conceder aprovação',async t=>{
+  const s=await evidenceFixture(t);
+  const calls=s.adapter.sent.length;
+  s.adapter.verifierReply=()=>({latestResult:pendingOnly});
+  await phase(s,s.id,'continue');
+  await waitFor('pausa por provas',()=>s.task().status==='paused'||s.adapter.continued.length>0);
+  assert.equal(s.adapter.sent.length,calls+2);
+  assert.equal(s.task().verifier?.verdict,'rejected');
+  assert.equal(s.task().resume?.pauseCode,'mission_evidence');
+  assert.equal(s.adapter.continued.length,0);
+});
+
+test('provas 4971 | defeito concreto em parecer misto ainda inicia reparo',async t=>{
+  const s=await evidenceFixture(t);
+  const task=s.task();
+  await s.scheduler.configureMission(s.id,oneRule+'\nContinuidade | isolation.py',task.generation!);
+  s.adapter.verifierReply=()=>({latestResult:JSON.stringify({approved:false,justification:'Há falha real.',gaps:['Falha de continuidade.'],
+    references:[],checks:[{id:'R1',status:'evidence',refs:[]},{id:'R2',status:'gap',refs:[]}]})});
+  await phase(s,s.id,'continue');
+  await waitFor('reparo real',()=>s.adapter.continued.length>0||s.task().status==='paused');
+  assert.equal(s.adapter.continued.length,1);
+  assert.match(s.adapter.continued[0].text,/R2 gap/);
+});
+
+test('provas 4971 | cinco comandos deixam cinco resultados de saída em um único registro',async t=>{
+  const commands=Array.from({length:5},(_,i)=>'node -e "console.log('+ (5000+i)+')"');
+  const s=await pausaInvalida(t,{validationCommand:['@checks-v1',...commands].join('\n')});
+  const entries=s.store.reportEntries(s.task().id).filter(entry=>entry.kind==='validation');
+  assert.equal(entries.length,1);
+  assert.equal(entries[0].result.series?.planned,5);
+  assert.deepEqual(entries[0].result.series?.steps.map(step=>step.exitCode),[0,0,0,0,0]);
+  assert.match(s.task().validationOutput,/\[5\/5\] saída 0/);
+});
+
+test('provas 4971 | recorte de outro item ou texto inventado não vale como prova',async t=>{
+  const s=await evidenceFixture(t), root=join(s.root,'proj');
+  await writeFile(join(root,'outro.py'),'assert teste_secundario');
+  const task={...s.task(),missionRules:oneRule+'\nRequisito B | outro.py'};
+  const m=prepareMission(s.store,task,root,runtimeRevision(root),['R1'])!;
+  const extra=m.sources.find(p=>p.path==='@extra/isolation.py');
+  assert.ok(extra);
+  assert.equal(m.sources.some(p=>p.path==='@extra/outro.py'),false);
+  const references=[{path:extra.path,quote:'assert numero_de_entregas == 1',pageId:'d'.repeat(64)},
+    {path:'validacao.txt',quote:'passed',pageId:'e'.repeat(64)}];
+  const checks=[{id:'R1',status:'met' as const,refs:[0]},{id:'R2',status:'met' as const,refs:[0]}];
+  assert.throws(()=>verifyMatrix(m,{approved:true,checks,references}),/citação/);
+  references[0].quote='assert inventado';
+  assert.throws(()=>verifyMatrix(m,{approved:false,checks:[checks[0],{...checks[1],status:'evidence'}],references}),/citação/);
 });

@@ -6,6 +6,7 @@ import { redact } from "./supervised-files";
 
 type Parser = TestCommand["parser"];
 export interface ValidationResult {
+  series?: { planned: number; steps: Array<{ ok: boolean; exitCode: number | null; durationMs: number | null }> };
   ok: boolean; output: string; exitCode?: number | null;
   cases?: TestCase[]; casesTruncated?: boolean; durationMs?: number;
 }
@@ -133,11 +134,13 @@ export async function validateSeries(command: string, cwd: string, signal: Abort
     return { ok:false, exitCode:null, output:"Lista de validação inválida. Use de 1 a 10 linhas após @checks-v1." };
   const started = Date.now();
   const reports: string[] = [];
+  const series: NonNullable<ValidationResult["series"]> = { planned:commands.length, steps:[] };
   const cases: TestCase[] = [];
   let casesTruncated = false, size = 0;
   for (const [i, cmd] of commands.entries()) {
-    if (signal.aborted) return {ok:false, exitCode:null, output:reports.join("\n") + "\nInterrompido."};
+    if (signal.aborted) return {ok:false, exitCode:null, series, output:reports.join("\n") + "\nInterrompido."};
     const result = await validate(cmd, cwd, signal);
+    series.steps.push({ok:result.ok && !signal.aborted, exitCode:result.exitCode ?? null, durationMs:result.durationMs ?? null});
     const status = /^\s*git\s+status\s+--short\s*$/i.test(cmd);
     const output = status ? "Linhas de estado observadas (nomes omitidos) " +
       Math.max(0,result.output.trim().split(/\r?\n/).filter(Boolean).length - 1) : result.output;
@@ -150,7 +153,7 @@ export async function validateSeries(command: string, cwd: string, signal: Abort
     }
     if (!result.ok || signal.aborted || i === commands.length-1)
       return {ok:result.ok && !signal.aborted, exitCode:result.exitCode, durationMs:Date.now()-started,
-        output:reports.join("\n"), cases, casesTruncated};
+        output:reports.join("\n"), cases, casesTruncated, series};
   }
   throw new Error("Lista de validação vazia.");
 }

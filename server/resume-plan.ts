@@ -179,6 +179,7 @@ export function buildCheckpoint(
 }
 
 export interface RevisionContext {
+  evidenceOnly?: boolean;
   observations?: Record<string, string>;
   /** Current workspace revision hash, when the inventory succeeded. */
   revision?: string;
@@ -382,6 +383,10 @@ export function planResume(task: Task, context: RevisionContext = {}): ResumePla
     } else if (task.verifierModel && !basis?.revision && task.verifier?.verdict !== "approved") {
       recommendation = task.validationCommand ? "validate_only" : "configure_validation";
       reasons.push("Sem revisão registrada nas provas desta pausa; configure e execute a validação.");
+    } else if (task.missionRules && task.verifier?.verdict === "rejected"
+      && (context.evidenceOnly || task.verifier.matrixDecision === "evidence" || checkpoint?.pauseCode === "mission_evidence")) {
+      recommendation = "verify_only";
+      reasons.push("Faltam provas, sem defeito indicado na matriz. Confira as fontes autorizadas. A próxima revisão busca outros trechos e preserva o executor.");
     } else if (task.verifier?.verdict === "rejected") {
       recommendation = "repair";
       reasons.push("Parecer válido reprovou requisitos concretos; reparo direcionado na mesma sessão do executor.");

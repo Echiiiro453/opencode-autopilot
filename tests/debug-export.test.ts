@@ -83,3 +83,19 @@ test('L7 ZIP inclui estatística de páginas, separa consumo do painel e descart
   assert.equal(usage.verifier.tokens,30);
   for (const file of files.values()) assert.ok(!file.toString('utf8').includes(marker));
 });
+
+test('provas 4971 | ZIP registra cinco passos e oculta comandos e saídas',async()=>{
+  const secret="NAO_EXPORTAR_4971";
+  const task={updatedAt:1,status:'paused',mode:'opencode',attempt:221,cycles:49,
+    verifier:{dispatch:'done',verdict:'rejected',matrixDecision:'evidence',evidenceFocus:['R2','R3','R4','R6']}} as Task;
+  const steps=Array.from({length:5},(_,i)=>({ok:true,exitCode:0,durationMs:i+1,output:secret}));
+  const result=await buildDebugArchive(task,[{kind:'validation',at:1,attempt:221,command:secret,
+    result:{ok:true,exitCode:0,series:{planned:5,steps}}}],[],{scope:'task',includeService:false},
+    {appVersion:"test",nodeVersion:"v24",platform:"test"});
+  const files=await unzip(result.bytes);
+  const data=JSON.parse(files.get("validation/runs.jsonl")!.toString());
+  assert.equal(data.series.planned,5);
+  assert.deepEqual(data.series.steps.map((s:{position:number})=>s.position),[1,2,3,4,5]);
+  assert.equal(JSON.parse(files.get('task.json')!.toString()).verifier.matrixDecision,'evidence');
+  for(const buf of files.values())assert.equal(buf.includes(secret),false);
+});

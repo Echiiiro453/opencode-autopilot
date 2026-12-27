@@ -114,6 +114,8 @@ const taskRecordSchema = z.object({
   verifier: z.object({
     manual: z.boolean().optional(),
     guidance: z.enum(["final", "page", "citation", "format", "context"]).optional(),
+    evidenceFocus: z.array(z.string().regex(/^R(?:[1-9]|1[0-2])$/)).max(12).optional(),
+    matrixDecision: z.enum(["evidence","gap","other"]).optional(),
     supplemental: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(12).optional(),
     references: z.array(z.object({ path: z.string(), pageId: z.string().optional() })).optional(),
     evidence: z.object({ revision: z.string(), pending: finite, waived: finite,

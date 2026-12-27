@@ -4,6 +4,8 @@ export interface VerifierState {
   manual?: boolean;
   guidance?: "final" | "page" | "citation" | "format" | "context";
   supplemental?: string[];
+  evidenceFocus?: string[];
+  matrixDecision?: "evidence" | "gap" | "other";
   references?: { path: string; pageId?: string }[];
   evidence?: { revision: string; pending: number; waived: number; exclusions: { path: string; source: "config" }[] };
   sessionId: string;

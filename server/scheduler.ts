@@ -12,7 +12,7 @@ import { citedPage, contextLimit, recoverPageRequest, requestProgress } from "./
 import { completionSignal, filterPublicDiffs, reviewDiffs } from "./opencode-public";
 import type { Adapter, SessionSnapshot } from "./adapter";
 import { Store, type DiagnosticEvent, type NewTask } from "./store";
-import { prepareMission, saveBook, rememberVote } from "./mission";
+import { prepareMission, saveBook, rememberVote, pendingProof } from "./mission";
 import { validateSeries, type ValidationResult } from "./validator";
 import { resolveWorkspace } from "./workspace";
 import type { Mode, RevalidationRecurrence, ResumePhase, Task, TaskLimits, TaskSelection, ValidationExecution, ValidationSummaryView } from "../shared/types";
@@ -1157,6 +1157,7 @@ export class Scheduler {
         context = { ...context, revisionError: error instanceof Error ? redact(error.message) : "leitura falhou" };
       }
     }
+    context.evidenceOnly = pendingProof(this.store,task).length > 0;
     const plan = planResume(task, context);
     if (task.status === "paused") {
       const unavailable = this.store.paused ? "A fila está pausada; libere antes de retomar."
@@ -1577,7 +1578,7 @@ export class Scheduler {
     manual = task.status === "verifying" && !!task.verifier?.manual,
     review?: { invalid: number; transport: number; collections: number; collectionRounds?: number },
     sessionMode: "new" | "continue" | "reconcile" = "new",
-    guidance?: NonNullable<Task["verifier"]>["guidance"]) {
+    guidance?: NonNullable<Task["verifier"]>["guidance"], focusIds?: string[]) {
     const rounds = sessionMode === "reconcile" ? task.verifier?.rounds ?? 0 : (task.verifier?.rounds ?? 0) + 1;
     const reason = `Verificador independente acionado antes da conclusão (rodada ${rounds}).`;
     return this.store.transaction(() => {
@@ -1586,7 +1587,8 @@ export class Scheduler {
         status: "verifying", providerWait: undefined, reason, validationOutput,
         ...(refreshWindow ? { startedAt: Date.now(), lastActivityAt: Date.now() } : {}),
         verifier: sessionMode !== "new" && task.verifier ? {
-          ...task.verifier,
+          ...task.verifier, matrixDecision: undefined,
+          ...(focusIds ? { evidenceFocus: focusIds } : {}),
           ...(sessionMode === "continue" ? {
             guidance,
             promptId: `msg_${randomUUID().replaceAll("-", "")}`, dispatch: "prepared" as const,
@@ -1599,6 +1601,7 @@ export class Scheduler {
         } : {
           sessionId: `ses_${randomUUID().replaceAll("-", "")}`, promptId: `msg_${randomUUID().replaceAll("-", "")}`,
           dispatch: "prepared", startedAt: Date.now(), rounds, manual,
+          evidenceFocus: pendingProof(this.store,current),
           reason: task.verifier?.verdict === "rejected" ? `Reprovação anterior: ${task.verifier.reason}` : undefined,
         },
         ...(sessionMode === "new" ? { verifierPageQueue: [], verifierIndexOffset: 0,
@@ -1866,8 +1869,8 @@ export class Scheduler {
             attempt: task.attempt, cycle: task.cycles, detailCount: delivery.pages.length });
           activeOperation = "build_prompt";
           prompt = buildVerifierPrompt(bundle, delivery, finalRound);
-          if (mission && finalRound) prompt += "\nConfira novamente em @fonte os requisitos antes comprovados. Reprove se o material atual não os demonstrar.";
-          if (mission && guidance === "citation") prompt += "\nInclua checks para todos os requisitos. Cada met exige um índice de citação literal de sua própria @fonte e aprovação exige citação da validação.";
+          if (mission && finalRound) prompt += "\nConfira as fontes atuais e as saídas disponíveis. Reprove se o material atual for insuficiente.";
+          if (mission && guidance === "citation") prompt += "\nInclua checks para todos os requisitos. Cada met exige um índice de citação literal de sua própria @fonte ou @extra. A aprovação exige citação de validacao.txt.";
           if (guidance && guidance !== "final") prompt += "\n" + ({
             page: "Pedido inválido. Use apenas IDs do índice atual ou emita parecer.",
             citation: "Referência inválida. Copie path e pageId do mesmo cabeçalho e um trecho literal da página entregue.",
@@ -2094,17 +2097,32 @@ export class Scheduler {
           sessionMode = "continue";
           continue;
         }
-        // One last read in the same review if the model lost a previously
-        // demonstrated item. Never suppress a concrete gap or skip validation.
-        if (mission && verdict && !verdict.approved && !manual && !finalRound && this.full(current)
-          && delivery.counts.pending === 0 && !verdict.checks?.some(c => c.status === "gap")
-          && verdict.checks?.some(c => c.status === "evidence" && mission.book.history.at(-1)?.rows.some(
-            (r,i) => r.id === c.id && r.status === "met" && r.binding === mission.bindings[i]))) {
-          this.store.event(id, "Prova já vista em fonte estável. Conferindo as citações uma última vez na mesma revisão.");
-          task = this.prepareVerifier(current, current.validationOutput, false, manual,
-            { invalid, transport: transportErrors, collections: progress.noGain, collectionRounds: progress.rounds }, "continue", "final");
-          sessionMode = "continue";
-          continue;
+        const missing = verdict?.checks?.filter(c=>c.status === "evidence").map(c=>c.id) ?? [];
+        const defect = !!verdict?.checks?.some(c=>c.status === "gap");
+        const proofOnly = !!mission && !!verdict && !verdict.approved && !defect && missing.length>0;
+        // One bounded, read-only supplement. The same validation, inventory,
+        // authorization, page delivery and citation checks still apply.
+        if (mission && proofOnly && !manual && !finalRound && !task.verifier?.evidenceFocus?.length
+            && this.full(current) && delivery.counts.pending === 0) {
+          let expanded: ReturnType<typeof prepareMission>;
+          try {
+            expanded = prepareMission(this.store,current,workspace,{hash:baseHash,files:inventory},missing);
+          } catch {
+            return pause("Não foi possível conferir as fontes adicionais. Confira Progresso.", "mission_sources");
+          }
+          const extra = expanded?.sources.filter(s=>s.path.startsWith("@extra/")).length ?? 0;
+          const previouslyMet = mission.book.history.at(-1)?.rows.some(
+            (r,i)=>missing.includes(r.id) && r.status==="met" && r.binding===mission?.bindings[i]);
+          if (expanded && (extra || previouslyMet)) {
+            mission = bundle.mission = expanded;
+            this.store.event(id, "Conferência final sem acionar o executor. Requisitos " + missing.join(", ")
+              + " · fontes com trechos adicionais " + extra + ".");
+            task = this.prepareVerifier(current, current.validationOutput, false, manual,
+              {invalid,transport:transportErrors,collections:progress.noGain,collectionRounds:progress.rounds},
+              "continue","final",missing);
+            sessionMode = "continue";
+            continue;
+          }
         }
         const outcome = verdict ? verdict.approved ? "approved" : "rejected" : "invalid";
         const explanation = verdict ? redact(verdict.justification) : invalidReason;
@@ -2115,6 +2133,7 @@ export class Scheduler {
             verifierPageQueue: [], verifierIndexOffset: 0,
             ...(verdict ? { providerFailures: 0 } : {}),
             verifier: { ...current.verifier!, dispatch: "done", endedAt: Date.now(), verdict: outcome, reason: explanation,
+              matrixDecision: !mission || !verdict ? undefined : proofOnly ? "evidence" : defect ? "gap" : "other",
               references: verdict?.references.map(({ path, pageId }) => ({ path: redact(path), pageId })) },
           });
           if (verdict?.approved) {
@@ -2138,13 +2157,11 @@ export class Scheduler {
           continue;
         }
         if (verdict.approved) return;
+        if (proofOnly)
+          return pause("Faltam provas para " + missing.join(", ") + ". Confira fontes e validação em Progresso. "
+            + "Executor preservado. " + explanation.slice(0,500), "mission_evidence");
         if (stalled && !manual && this.full(current))
           return pause("Requisitos repetidos sem mudança nas fontes selecionadas. Confira os trechos e os comandos em Progresso.", "mission_loop");
-        if (mission && !manual && this.full(current) && verdict.checks?.some(r => r.status === "evidence")
-            && !verdict.checks.some(r => r.status === "gap")
-            && mission.book.history.at(-1)?.evidence === mission.evidence
-            && mission.book.history.at(-1)?.rows.every(r => r.status !== "gap"))
-          return pause("Faltam provas após nova tentativa. Confira os termos e a validação em Progresso. " + explanation.slice(0,500), "mission_evidence");
         clearTimeout(this.validationTimers.get(id));
         this.validations.delete(id);
         this.store.update(id, { instructionAwaitingActivity: true });

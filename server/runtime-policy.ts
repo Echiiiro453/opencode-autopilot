@@ -3,42 +3,46 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, real
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { MUSE_RUNTIME_FILES, type RuntimePolicy } from "../shared/types";
 import type { ProjectRevision } from "../shared/supervised";
-import { relativePath, revision } from "./supervised-files";
+import { relativePath, revision, sensitive } from "./supervised-files";
 import { digest } from "./supervised-store";
 
-/**
- * Política de runtime (perfil muse-gateway), seções 3.2/4.1.
- *
- * Elegíveis são EXCLUSIVAMENTE os literais na raiz `cookies-muse.txt` e
- * `metrics_history.jsonl` — sem diretórios, sem variantes, nunca `.gitignore`
- * nem qualquer outro nome. O corpo de um elegível presente NUNCA é lido:
- * `files` guarda um marcador estável de presença (criação/ausência altera o
- * hash; conteúdo/tamanho/mtime não) e `observations` (metadado privado)
- * guarda só uma string de metadados (size/mtimeMs do lstat). `critical`
- * prevalece sobre `paths` em sobreposição: o arquivo volta a ser lido e
- * inventariado normalmente. Sem política, `runtimeRevision` é a revisão
- * estrita; inventário estrito e backup continuam lendo/copiando tudo.
- */
+import { MAX_RUNTIME_NAMES, runtimeName, legacyName } from "../shared/runtime-names";
+
+// V1 keeps the two legacy literals. V2 permits explicit, non-sensitive journal names.
+// No extension is ever sufficient for tolerance. Registration, root, Git and file
+// identity checks apply again at every capture. Critical entries always win.
+export const permittedRuntimeName = (value: string) =>
+  legacyName(value) || (runtimeName(value) && !sensitive(value));
+
+export function projectKey(root: string) {
+  const canonical = realpathSync(root);
+  const info = statSync(canonical, { bigint: true });
+  if (!info.isDirectory() || !info.ino) throw new Error("Pasta sem identidade estável.");
+  return digest(JSON.stringify([canonical, String(info.dev), String(info.ino), String(info.birthtimeNs)]));
+}
+
 const LITERALS = new Set<string>(MUSE_RUNTIME_FILES);
 const fold = (value: string) => value.toLowerCase();
 
-function canonicalList(values: string[], label: string, allowEmpty: boolean): string[] {
+function canonicalList(values: string[], label: string, allowEmpty: boolean, project: boolean): string[] {
   if (!Array.isArray(values) || (!allowEmpty && !values.length))
     throw new Error(`Política de runtime: ${label} deve ser uma lista${allowEmpty ? "" : " não vazia"}.`);
+  if (values.length > MAX_RUNTIME_NAMES) throw new Error("Limite de arquivos excedido.");
   for (const value of values)
-    if (typeof value !== "string" || !LITERALS.has(value))
-      throw new Error(`Política de runtime: ${label} aceita somente cookies-muse.txt e metrics_history.jsonl na raiz.`);
+    if (typeof value !== "string" || !(project ? permittedRuntimeName(value) : LITERALS.has(value)))
+      throw new Error(project ? "Use um log ou journal local permitido na raiz." : `Política de runtime: ${label} aceita somente cookies-muse.txt e metrics_history.jsonl na raiz.`);
   return [...new Set(values)].sort();
 }
 
 function validatePolicy(policy: RuntimePolicy): RuntimePolicy {
-  if (!policy || typeof policy !== "object" || policy.version !== 1 || policy.profile !== "muse-gateway"
+  const project = policy?.version === 2 && policy?.profile === "project";
+  if (!policy || typeof policy !== "object" || !(project || policy.version === 1 && policy.profile === "muse-gateway")
     || typeof policy.root !== "string" || !isAbsolute(policy.root))
     throw new Error("Política de execução inválida. Confira ou desative o perfil antes de revalidar.");
   return {
-    version: 1, profile: "muse-gateway", root: policy.root,
-    paths: canonicalList(policy.paths, "paths", false),
-    critical: canonicalList(policy.critical, "critical", true),
+    version: policy.version, profile: policy.profile, root: policy.root,
+    paths: canonicalList(policy.paths, "paths", false, project),
+    critical: canonicalList(policy.critical, "critical", true, project),
   };
 }
 
@@ -77,7 +81,7 @@ function checkWindowsAttributes(root: string, present: Set<string>) {
   try {
     if (!/^[A-Za-z]:\\/.test(root) || !process.env.SystemRoot) throw new Error();
     for (const name of present) {
-      if (!LITERALS.has(name)) throw new Error();
+      if (!permittedRuntimeName(name)) throw new Error();
       const listed = execFileSync(join(process.env.SystemRoot, "System32/cmd.exe"),
         ["/d", "/c", "dir", "/a:-l-d", "/r", name], { cwd: root, env: { ...process.env, DIRCMD: "" },
           encoding: "utf8", stdio: "pipe", windowsHide: true, timeout: 3000 });
@@ -101,8 +105,9 @@ function checkWindowsAttributes(root: string, present: Set<string>) {
 function checkLiteralFiles(root: string, policy: RuntimePolicy) {
   // Caixa: variante de caixa do literal na raiz seria lida como arquivo comum
   // (e no Windows é o mesmo arquivo) — recusar em vez de adivinhar.
+  const names = new Set([...LITERALS, ...policy.paths, ...policy.critical]);
   for (const entry of readdirSync(root))
-    if (!LITERALS.has(entry) && LITERALS.has(fold(entry)))
+    if (!names.has(entry) && names.has(fold(entry)))
       throw new Error(`Política de runtime: variante de caixa do literal na raiz: ${entry}; recusado.`);
   const present = new Set<string>();
   for (const path of new Set([...policy.paths, ...policy.critical])) {
@@ -200,7 +205,7 @@ function checkGit(root: string, policy: RuntimePolicy) {
 }
 
 /** Canonicaliza root, valida literais e confere Git; não escreve nada. */
-export function normalizeRuntime(root: string, paths: string[], critical: string[]): RuntimePolicy {
+export function normalizeRuntime(root: string, paths: string[], critical: string[], project = false): RuntimePolicy {
   if (typeof root !== "string" || !root.trim()) throw new Error("Política de runtime: root inválido.");
   const resolved = resolve(root);
   let rootStat;
@@ -213,9 +218,12 @@ export function normalizeRuntime(root: string, paths: string[], critical: string
   if (!rootStat.isDirectory())
     throw new Error("Política de runtime: root deve ser um diretório existente.");
   const policy = validatePolicy({
-    version: 1, profile: "muse-gateway", root: realpathSync(resolved), paths, critical,
+    version: project ? 2 : 1, profile: project ? "project" : "muse-gateway", root: realpathSync(resolved), paths, critical,
   });
-  checkLiteralFiles(policy.root, policy);
+  const present = checkLiteralFiles(policy.root, policy);
+  for (const name of policy.paths)
+    if (eligible(name, policy) && !legacyName(name) && !present.has(name))
+      throw new Error("O arquivo de execução precisa existir na raiz do projeto.");
   checkGit(policy.root, policy);
   return policy;
 }
@@ -263,15 +271,22 @@ export function runtimeRevision(
   const effective = { ...normalized, root: canonicalWorkspace };
   checkGit(canonicalWorkspace, effective);
   const present = checkLiteralFiles(canonicalWorkspace, effective);
+  const names = new Set([...LITERALS, ...effective.paths, ...effective.critical]);
   const observations: Record<string, string> = Object.create(null);
   const result = revision(canonicalWorkspace, (path, metadata) => {
-    if (!LITERALS.has(path) && LITERALS.has(fold(path)))
+    if (!names.has(path) && names.has(fold(path)))
       throw new Error(`Política de runtime: variante de caixa do literal na raiz: ${path}; recusado.`);
-    if (LITERALS.has(path) && metadata.nlink !== 1)
+    if (names.has(path) && metadata.nlink !== 1)
       throw new Error(`Política de runtime: ${path} tem hard link (nlink=${metadata.nlink}); recusado.`);
     if (!eligible(path, effective)) return undefined;
     if (!present.has(path)) throw new Error(`${path} surgiu durante o inventário.`);
     observations[path] = `present;size=${metadata.size};mtimeMs=${Math.trunc(metadata.mtimeMs)}`;
+    if (!legacyName(path)) {
+      const st = lstatSync(join(canonicalWorkspace, path), { bigint: true });
+      if (!st.isFile() || st.nlink !== 1n || !st.ino)
+        throw new Error("Arquivo operacional sem identidade estável.");
+      return { hash: digest(JSON.stringify(["runtime-v2", path, String(st.dev), String(st.ino), String(st.birthtimeNs)])), size: 0 };
+    }
     return presenceMarker(path);
   });
   for (const path of present) {

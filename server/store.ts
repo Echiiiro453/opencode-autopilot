@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { AuditEvent, Mode, Task } from "../shared/types";
+import type { AuditEvent, Mode, Task, RuntimePolicy } from "../shared/types";
 import { HttpError } from "./errors";
 import type { ValidationResult } from "./validator";
 
@@ -95,6 +95,8 @@ const taskRecordSchema = z.object({
   maxTransportErrors: finite.optional(),
   verifier: z.object({
     manual: z.boolean().optional(),
+    guidance: z.enum(["final", "page", "citation", "format", "context"]).optional(),
+    supplemental: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(12).optional(),
     references: z.array(z.object({ path: z.string(), pageId: z.string().optional() })).optional(),
     evidence: z.object({ revision: z.string(), pending: finite, waived: finite,
       exclusions: z.array(z.object({ path: z.string(), source: z.literal("config") })) }).optional(),
@@ -131,6 +133,11 @@ const taskRecordSchema = z.object({
   autonomy: z.enum(["full", "supervised"]).default("full"),
   cycles: finite.default(0),
   nextAttemptAt: nullableFinite,
+  cycleSent: z.boolean().optional(),
+  consecutiveSessionFailures: z.number().int().nonnegative().optional(),
+  providerFailures: z.number().int().nonnegative().optional(),
+  providerWait: z.object({ phase: z.enum(["execution", "verification"]), until: finite,
+    kind: z.enum(["quota", "rate", "auth"]), count: z.number().int().min(1).max(4) }).strict().optional(),
   retryContext: z.string().default(""),
   recoverable: z.boolean().default(false),
   spentTokens: finite.default(0),
@@ -174,7 +181,7 @@ const taskRecordSchema = z.object({
     savedAt: finite,
   }).nullable().default(null),
   runtimePolicy: z.object({
-    version: z.number().int().positive(), profile: z.literal("muse-gateway"), root: z.string(),
+    version: z.number().int().positive(), profile: z.enum(["muse-gateway", "project"]), root: z.string(),
     paths: z.array(z.string()), critical: z.array(z.string()),
   }).nullable().optional(),
   lastValidation: z.object({
@@ -299,7 +306,21 @@ export class Store {
     return this.parseTask(id, row.data);
   }
 
-  create(input: NewTask, mode: Mode): Task {
+  projectRuntime(key: string): { stamp: string; policy: RuntimePolicy | null } {
+    const row = this.db.prepare("SELECT value FROM settings WHERE key=?").get("runtime:"+key);
+    if (!row) return { stamp: "none", policy: null };
+    const data = JSON.parse(String(row.value));
+    if (!data || typeof data.stamp !== "string" || !(data.policy === null || data.policy?.profile === "project"
+      || data.policy?.profile === "muse-gateway")) throw new HttpError(409, "Perfil de projeto inválido.");
+    return data;
+  }
+
+  saveProjectRuntime(key: string, policy: RuntimePolicy | null) {
+    this.db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)")
+      .run("runtime:"+key, JSON.stringify({ stamp: randomUUID(), policy }));
+  }
+
+  create(input: NewTask, mode: Mode, initialPolicy: RuntimePolicy | null = null): Task {
     const now = Date.now();
     const task: Task = {
       ...input, id: randomUUID(), mode, status: "pending", sessionId: null, promptId: null,
@@ -317,7 +338,7 @@ export class Store {
       verifierModel: input.verifierModel,
       evidenceExclusions: input.evidenceExclusions,
       retryContext: "", recoverable: false, spentTokens: 0, spentCostUsd: 0,
-      generation: 0, resume: null, runtimePolicy: null,
+      generation: 0, resume: null, runtimePolicy: initialPolicy,
     };
     return this.transaction(() => {
       this.db.prepare("INSERT INTO tasks VALUES (?, ?)").run(task.id, JSON.stringify(task));

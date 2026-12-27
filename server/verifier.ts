@@ -32,6 +32,8 @@ export interface VerifierBundle {
    * (omissão `@operacional`, `source: "config"`, conta em `waived`).
    */
   operationalPaths?: string[];
+  /** Local policy, already checked by runtimeRevision. Only observed paths can be waived. */
+  projectPaths?: string[];
 }
 
 export function verifierEvidence(bundle: VerifierBundle): Delivery {
@@ -73,7 +75,12 @@ export function verifierEvidence(bundle: VerifierBundle): Delivery {
   const patchSize = Math.min(8000, Math.max(256, Math.floor((265_000 - capture.reserved()) / Math.max(1, diffs.length)) - 400));
   for (const diff of diffs) {
     const file = normalizeDiffPath(diff.file);
-    const privacy = classifyDiff(diff, bundle.operationalPaths);
+    const privacy = classifyDiff(diff, bundle.operationalPaths, bundle.projectPaths);
+    if (privacy.operational && bundle.projectPaths?.length && (!file || !bundle.operationalPaths?.includes(file)
+      || !privacy.waivableOperational || privacy.empty || privacy.encoded)) {
+      capture.missing("@operacional", "Alteração operacional fora da tolerância.");
+      continue;
+    }
     if (privacy.waivableOperational) { capture.excluded("@operacional"); continue; }
     // Dispensa explícita do operador (evidenceExclusions) só vale para
     // modificação isolada: criação, remoção, rename/copy e material misto
@@ -111,6 +118,7 @@ export function buildVerifierPrompt(bundle: VerifierBundle, delivery = verifierE
     `Revisão: ${bundle.revision.slice(0, 128)}`,
     `Comando de validação: ${command.slice(0, 4000) || "não configurado"}${command.length > 4000 ? " [truncado]" : ""}`,
     contextProtocol,
+    "Solicite de 1 a 12 IDs distintos do índice complementar, sem repetir páginas. Cite apenas trechos presentes nesta entrega. Se faltar contexto, peça os trechos disponíveis antes de solicitar reparo.",
     `Estado do contexto: ${pages.length} páginas entregues nesta chamada; ${counts.pending} pendentes; ${available.length} IDs elegíveis visíveis; ${counts.waived} dispensas. Peça no máximo 12 IDs únicos por resposta.`
       + (available[0] ? ` Exemplo: {"version":2,"needsPages":["${available[0].id}"]}.` : " Nenhum ID elegível visível; avalie as provas presentes sem inventar IDs nem aprovar sem base."),
     bundle.diffsUnavailable ? "Patches indisponíveis nesta sessão." : "",

@@ -1,14 +1,17 @@
+import { ProviderBlocked, waitPlan } from "./provider-limit";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { redact, sensitive } from "./supervised-files";
-import { inventoryHash, normalizeRuntime, runtimeRevision } from "./runtime-policy";
+import type { ProfileScope } from "../shared/runtime-names";
+import { legacyName } from "../shared/runtime-names";
+import { inventoryHash, normalizeRuntime, runtimeRevision, projectKey } from "./runtime-policy";
 import { activityNote, buildCheckpoint, formatValidationDelta, hashText, matchesProof, planResume,
   proofBinding, runtimeActivity, validationDelta, validationPolicy, type ResumeAction, type ResumePlan, type RevisionContext } from "./resume-plan";
 import { buildVerifierPrompt, parseVerifierReply, validateReferences, verifierEvidence, type VerifierBundle } from "./verifier";
 import { citedPage, contextLimit, recoverPageRequest, requestProgress } from "./etapas-evidence";
 import { completionSignal, filterPublicDiffs, reviewDiffs } from "./opencode-public";
 import type { Adapter, SessionSnapshot } from "./adapter";
-import { Store, type DiagnosticEvent } from "./store";
+import { Store, type DiagnosticEvent, type NewTask } from "./store";
 import { validate, type ValidationResult } from "./validator";
 import { resolveWorkspace } from "./workspace";
 import type { Mode, RevalidationRecurrence, ResumePhase, Task, TaskLimits, TaskSelection, ValidationExecution, ValidationSummaryView } from "../shared/types";
@@ -165,7 +168,7 @@ export class Scheduler {
     if (["completed", "cancelled", "failed"].includes(task.status)) throw new HttpError(409, "A tarefa já foi encerrada.");
     this.store.transaction(() => {
       if (task.status === "pending" || (task.status === "paused" && !task.stopRequested)) {
-        this.store.update(id, { status: target, recoverable: false, nextAttemptAt: null, reason: target === "paused" ? "Pausada pelo usuário." : "Cancelada pelo usuário." });
+        this.store.update(id, { status: target, providerWait: undefined, recoverable: false, nextAttemptAt: null, reason: target === "paused" ? "Pausada pelo usuário." : "Cancelada pelo usuário." });
       } else {
         this.store.update(id, { stopRequested: target, recoverable: false, nextAttemptAt: null, reason: "Interrupção solicitada; aguardando confirmação." });
       }
@@ -194,6 +197,7 @@ export class Scheduler {
 
   retry(id: string) {
     const task = this.store.get(id);
+    if (task.providerWait) throw new HttpError(409, "A tarefa está aguardando o provedor. Suspenda a retomada automática antes de alterar a execução.");
     if (!["failed", "paused"].includes(task.status) || task.stopRequested) throw new HttpError(409, "Aguarde o encerramento antes de tentar novamente.");
     if (task.maxAttempts > 0 && task.attempt >= task.maxAttempts) throw new HttpError(409, "Limite de tentativas atingido.");
     if (task.mode !== this.mode) throw new HttpError(409, "Esta tarefa pertence a outro modo de execução.");
@@ -204,6 +208,7 @@ export class Scheduler {
 
   async updateSelection(id: string, selection: SelectionEdit): Promise<Task> {
     const task = this.store.get(id);
+    if (task.providerWait) throw new HttpError(409, "A tarefa está aguardando o provedor. Suspenda a retomada automática antes de alterar a execução.");
     const validate = this.adapter.validateSelection?.bind(this.adapter);
     if (task.mode !== "opencode" || task.mode !== this.mode || !validate) {
       throw new HttpError(409, "Esta tarefa não permite alterar seleção de modelos.");
@@ -386,7 +391,7 @@ export class Scheduler {
             ? { ...entry, status: "running", startedAt: Date.now() } : entry),
           ...(!hasPreviousBatch ? { initialResult: current.result, initialValidationOutput: current.validationOutput } : {}),
           result: "", validationOutput: "", lastActivityAt: Date.now(), activityKey: snapshot.activityKey,
-          cycles: (current.cycles ?? 0) + 1, instructionDispatch: "prepared", instructionAwaitingActivity: true,
+          cycles: (current.cycles ?? 0) + 1, instructionDispatch: "prepared", instructionAwaitingActivity: true, cycleSent: true,
           reason: "Enviando próximas instruções à mesma sessão.",
           resume: null,
         });
@@ -425,6 +430,7 @@ export class Scheduler {
   private async resumeSession(id: string, longRunning = false) {
     if (this.stopping || this.tickPromise) throw new HttpError(409, "Aguarde a sincronização da fila e tente novamente.");
     const task = this.store.get(id);
+    if (task.providerWait) throw new HttpError(409, "A tarefa está aguardando o provedor. Suspenda a retomada automática antes de alterar a execução.");
     if (task.status !== "paused" || task.stopRequested || task.dispatch !== "sent" || !task.sessionId) {
       throw new HttpError(409, "É necessário uma sessão pausada com interrupção confirmada.");
     }
@@ -522,7 +528,7 @@ export class Scheduler {
         }
         if (resumed.verifierModel && resumed.verifier?.verdict !== "approved") {
           this.store.event(id, "Retomada por fase: repetindo somente a revisão independente (executor preservado).");
-          await this.resumeVerification(id, true);
+          await this.resumeVerification(id, true, !this.full(resumed));
           return;
         }
         if (!resumed.verifierModel) {
@@ -571,7 +577,7 @@ export class Scheduler {
     this.store.transaction(() => {
       this.store.db.prepare("INSERT OR REPLACE INTO attempts VALUES (?, ?, ?)").run(task.id, task.attempt, JSON.stringify(task));
       this.store.update(task.id, {
-        status: "pending", sessionId: null, promptId: null, dispatch: "prepared",
+        status: "pending", cycleSent: false, providerWait: undefined, providerFailures: 0, sessionId: null, promptId: null, dispatch: "prepared",
         verifier: undefined, verifierUsage: undefined,
         startedAt: null, lastActivityAt: null, activityKey: "", tokens: 0, costUsd: 0,
         result: "", validationOutput: "", stopRequested: null, recoverable: false, confirmationPending: false,
@@ -580,7 +586,7 @@ export class Scheduler {
         resume: null, lastValidation: undefined, revalidation: undefined,
         nextAttemptAt: delayMs > 0 ? Date.now() + delayMs : null,
         reason: delayMs > 0 ? `Nova tentativa automática em ${Math.round(delayMs / 1000)}s.` : "",
-        ...(manual ? { cycles: 0, spentTokens: 0, spentCostUsd: 0 } : {
+        ...(manual ? { consecutiveSessionFailures: 0, cycles: 0, spentTokens: 0, spentCostUsd: 0 } : {
           spentTokens: (task.spentTokens ?? 0) + task.tokens,
           spentCostUsd: (task.spentCostUsd ?? 0) + task.costUsd,
         }),
@@ -602,12 +608,14 @@ export class Scheduler {
   }
 
   /** Envia um ciclo de continuação/reparo/nudge para a mesma sessão. */
-  private async sendCycle(task: Task, kind: string, text: string): Promise<boolean> {
+  private async sendCycle(task: Task, kind: string, text: string, afterWait = false): Promise<boolean> {
     const maxCycles = this.maxCycles(task);
     if (!this.adapter.continue || (maxCycles > 0 && (task.cycles ?? 0) >= maxCycles)) return false;
     const updated = this.store.transaction(() => {
       const next = this.store.update(task.id, {
         status: "running", stopRequested: null, recoverable: false,
+        cycleSent: true, providerWait: undefined,
+        ...(afterWait ? { instructionAwaitingActivity: true } : {}),
         cycles: (task.cycles ?? 0) + 1, lastActivityAt: Date.now(),
         reason: `Autonomia total: ${kind} (ciclo ${(task.cycles ?? 0) + 1}/${maxCycles || "ilimitado"}).`,
       });
@@ -622,6 +630,13 @@ export class Scheduler {
     } catch {
       const current = this.store.get(task.id);
       if (current.stopRequested) return true;
+      if (afterWait) {
+        this.store.update(task.id, { stopRequested: "paused", recoverable: false,
+          reason: "Retomada do provedor sem confirmação de envio. Confira a sessão antes de prosseguir.",
+          resume: buildCheckpoint(current, "execution", "delivery_unconfirmed") });
+        this.store.event(task.id, "Envio incerto após a espera. Reenvio bloqueado.", "warning");
+        return true;
+      }
       this.store.transaction(() => {
         this.store.update(task.id, {
           stopRequested: "paused", recoverable: true,
@@ -661,6 +676,48 @@ export class Scheduler {
     try { await work; } finally { this.tickPromise = undefined; }
   }
 
+  private async wakeProvider(task: Task) {
+    const wait = task.providerWait!;
+    const id = task.id;
+    const unchanged = () => !this.store.paused && !this.stopping
+      && this.store.get(id).generation === task.generation;
+    const hold = (reason: string) => {
+      if (!unchanged()) return;
+      this.store.update(id, { providerWait: undefined, recoverable: false, reason });
+      this.store.event(id, reason, "warning");
+    };
+    if (!this.full(task) || task.mode !== this.mode || task.confirmationPending || task.stopRequested
+      || !task.resume || task.resume.generation !== task.generation || task.resume.attempt !== task.attempt
+      || task.resume.resumePhase !== wait.phase || task.resume.executor.sessionId !== task.sessionId
+      || task.resume.pauseCode !== "provider_" + wait.kind || !task.sessionId || wait.kind === "auth")
+      return hold("A tarefa mudou durante a espera. Confira o estado antes de retomar.");
+    const exceeded = this.limit(task, true);
+    if (exceeded) return hold(exceeded);
+    try {
+      if (wait.phase === "verification") {
+        if (task.verifier?.manual || !this.reviewResumable(task) || !task.resume.basis?.revision)
+          return hold("A prova de revisão precisa ser conferida antes de retomar.");
+        await this.resumeVerification(id, true, false, true);
+        return;
+      }
+      await resolveWorkspace(this.workspaceRoot, task.workspace, this.allowAnyWorkspace);
+      const snapshot = await this.adapter.inspect(task);
+      if (!unchanged()) return;
+      if (snapshot.active || snapshot.awaitingInput || !snapshot.received || snapshot.exists === false
+        || snapshot.outcome !== "failed" || snapshot.providerLimit?.kind !== wait.kind
+        || snapshot.activityKey !== task.activityKey || task.dispatch !== "sent")
+        return hold("A sessão mudou durante a espera. Confira o estado antes de retomar.");
+      const observed = { ...task, ...consumption(task, snapshot) };
+      const limit = this.limit(observed, true);
+      if (limit) return hold(limit);
+      if (!await this.sendCycle(observed, "retomada após espera pelo provedor",
+        "A última resposta foi interrompida pelo provedor. Confira o que já foi feito nesta sessão. Continue apenas as pendências do objetivo autorizado, sem repetir ações concluídas. Valide antes de encerrar com AUTOPILOT_DONE.", true))
+        hold("Não há ciclos disponíveis para retomar esta sessão.");
+    } catch (error) {
+      hold(error instanceof HttpError ? redact(error.message) : "Não foi possível confirmar a sessão após a espera. Confira o estado.");
+    }
+  }
+
   private async runTick() {
     const connectionBefore = `${this.connection.ok}:${this.connection.message}`;
     try {
@@ -689,11 +746,18 @@ export class Scheduler {
         return;
       }
       if (this.store.paused) return;
+      const waiting = this.store.list().find(t => t.mode === this.mode && t.status === "paused"
+        && t.providerWait && (t.providerWait.until <= Date.now() || this.limit(t, true))
+        && !this.supervisor.blocksWorkspace(t.workspace));
+      if (waiting) {
+        await this.wakeProvider(waiting);
+        return;
+      }
       // Pausas recuperáveis (entrega/conexão/shutdown/validação interrompida)
       // voltam sozinhas na autonomia total — agora pela decisão de fase: fases
       // finais repetem a fase (validação/revisão), nunca abrem outra sessão.
       for (const task of this.store.list()) {
-        if (!(task.status === "paused" && task.recoverable && this.full(task)
+        if (!(task.status === "paused" && !task.providerWait && task.recoverable && this.full(task)
           && !task.confirmationPending
           && (task.maxAttempts === 0 || task.attempt < task.maxAttempts))) continue;
         const phase = task.resume?.resumePhase;
@@ -819,7 +883,7 @@ export class Scheduler {
     // Inatividade na autonomia total vira um empurrão, não uma pausa:
     // só pausa quando os ciclos acabam ou o limite é de orçamento/tempo.
     if (limit === "Limite de inatividade atingido." && !task.stopRequested
-      && task.status === "running" && this.full(task)) {
+      && task.status === "running" && this.full(task) && !task.instructionAwaitingActivity) {
       const nudged = await this.sendCycle(task, "empurrão por inatividade",
         "Você ficou inativo sem concluir o objetivo. Continue agora, sem aguardar o usuário: retome de onde parou, decida o que faltar, implemente, teste e corrija até concluir. Termine com AUTOPILOT_DONE somente quando estiver totalmente feito e verificado; se ainda faltar algo, termine com AUTOPILOT_CONTINUE e o que falta.");
       if (nudged) return;
@@ -890,6 +954,22 @@ export class Scheduler {
         if (!activityChanged && !snapshot.active) return;
         task = this.store.update(task.id, { instructionAwaitingActivity: false });
       }
+      if (snapshot.turnUnconfirmed) {
+        const reason = "Falha sem vínculo confirmado com o pedido atual. Confira a sessão antes de retomar.";
+        this.store.update(task.id, { status: "paused", recoverable: false, reason,
+          resume: buildCheckpoint(task, "execution", "delivery_unconfirmed") });
+        this.store.event(task.id, reason, "warning");
+        return;
+      }
+      if (!snapshot.active && !snapshot.awaitingInput && snapshot.received && snapshot.outcome === "failed" && snapshot.providerLimit) {
+        const plan = waitPlan(task, snapshot.providerLimit, "execution", this.full(task) && !!task.sessionId && !!this.adapter.continue && !this.limit(task, true));
+        this.store.transaction(() => {
+          this.store.update(task.id, { ...plan, status: "paused", recoverable: false,
+            resume: buildCheckpoint(task, "execution", "provider_" + snapshot.providerLimit!.kind) });
+          this.store.event(task.id, plan.reason, "warning");
+        });
+        return;
+      }
       if (snapshot.awaitingInput && this.full(task) && this.adapter.autoResolveInput) {
         // Autonomia total: permissão/formulário não espera o usuário.
         try {
@@ -945,7 +1025,21 @@ export class Scheduler {
       if (snapshot.outcome !== "succeeded") {
         const detail = snapshot.error ? ` ${snapshot.error}` : "";
         const reason = `Sessão encerrada: ${snapshot.outcome}.${detail}`;
-        const current = this.store.update(task.id, { result: snapshot.result ? redact(snapshot.result) : task.result, reason });
+        const failures = (task.consecutiveSessionFailures ?? 0) + 1;
+        const current = this.store.update(task.id, {
+          result: snapshot.result ? redact(snapshot.result) : task.result, reason, consecutiveSessionFailures: failures,
+        });
+        // A gateway may wrap the original cause as a generic transport failure.
+        // Do not infer quota from unstructured output or spawn sessions forever.
+        if (this.full(current) && failures >= 3 && (task.maxAttempts === 0 || task.attempt < task.maxAttempts)) {
+          const message = "Três falhas seguidas de sessão sem conclusão. Confira o provedor e a conexão. Cota não confirmada.";
+          this.store.transaction(() => {
+            this.store.update(task.id, { status: "paused", recoverable: false, reason: message,
+              resume: buildCheckpoint(current, "execution", "repeated_session_failure") });
+            this.store.event(task.id, message, "warning");
+          });
+          return;
+        }
         if (this.autoRetryOrFail(current, reason)) return;
         this.store.transaction(() => {
           this.store.update(task.id, {
@@ -956,7 +1050,7 @@ export class Scheduler {
         });
         return;
       }
-      task = this.store.update(task.id, { result: redact(snapshot.latestResult ?? snapshot.result) });
+      task = this.store.update(task.id, { providerFailures: 0, consecutiveSessionFailures: 0, result: redact(snapshot.latestResult ?? snapshot.result) });
       if (this.mode !== "demo") {
         // Sem comando configurado, a autonomia descobre o teste do projeto.
         const command = task.validationCommand
@@ -1106,6 +1200,7 @@ export class Scheduler {
   private async executeResumePhase(id: string, input: { action: ResumeAction; expectedAttempt: number; expectedGeneration: number }) {
     if (this.stopping || this.tickPromise) throw new HttpError(409, "Aguarde a sincronização da fila e tente novamente.");
     const task = this.store.get(id);
+    if (task.providerWait) throw new HttpError(409, "A tarefa está aguardando o provedor. Suspenda a retomada automática antes de alterar a execução.");
     if ((task.generation ?? 0) !== input.expectedGeneration || task.attempt !== input.expectedAttempt) {
       throw new HttpError(409, "A prévia da retomada está desatualizada; atualize o plano e revise a recomendação.");
     }
@@ -1131,7 +1226,7 @@ export class Scheduler {
     }
     if (input.action === "continue") {
       if (plan.recommendation === "verify_only") {
-        await this.resumeVerification(id);
+        await this.resumeVerification(id, false, !this.full(task));
         return { ok: true as const };
       }
       if (plan.recommendation === "validate_only" || plan.recommendation === "repair" && task.validationCommand && !this.validationProofValid(task)) {
@@ -1233,7 +1328,7 @@ export class Scheduler {
   }
 
   /** Re-dispatch only the independent reviewer, preserving executor and proofs. */
-  private async resumeVerification(id: string, internal = false, manual = true) {
+  private async resumeVerification(id: string, internal = false, manual = true, afterWait = false) {
     if (!internal && (this.stopping || this.tickPromise)) throw new HttpError(409, "Aguarde a sincronização da fila e tente novamente.");
     const task = this.store.get(id);
     if (task.status !== "paused" || task.stopRequested) throw new HttpError(409, "A tarefa não está pausada para retomar a revisão.");
@@ -1266,7 +1361,7 @@ export class Scheduler {
         throw new HttpError(409, "O estado mudou durante a preparação da revisão.");
       }
       const hasBoundContext = !!task.verifierContextRevision;
-      const resumeSessionMode: "new" | "continue" | "reconcile" = task.verifier?.sessionId && hasBoundContext
+      const resumeSessionMode: "new" | "continue" | "reconcile" = !afterWait && task.verifier?.sessionId && hasBoundContext
         ? ["sending", "sent"].includes(task.verifier.dispatch) ? "reconcile"
           : (task.verifierPageQueue?.length ?? 0) ? "continue" : "new"
         : "new";
@@ -1300,7 +1395,8 @@ export class Scheduler {
         : undefined;
       // A resumed review gets its own runtime window instead of inheriting an expired one.
       const sessionMode = resumeSessionMode;
-      const prepared = this.prepareVerifier(task, task.validationOutput, true, manual, restored, sessionMode);
+      if (afterWait && this.limit(task, true)) throw new HttpError(409, this.limit(task, true)!);
+      const prepared = this.prepareVerifier(task, task.validationOutput, !afterWait, manual, restored, sessionMode);
       this.armValidationTimeout(prepared, controller);
       const job = this.verify(prepared, "Retomada por fase: revisão repetida sem nova execução do executor.",
         controller.signal, summary, restored, manual, capture && { workspace, capture }, sessionMode).finally(() => {
@@ -1317,7 +1413,37 @@ export class Scheduler {
     }
   }
 
+  /** Use the remembered policy only after revalidating it for this exact folder. */
+  createWithRuntime(input: NewTask) {
+    if (this.mode !== "opencode") return this.store.create(input, this.mode);
+    let initial: Task["runtimePolicy"] = null;
+    let key = "", stamp = "";
+    try {
+      key = projectKey(input.workspace);
+      const saved = this.store.projectRuntime(key);
+      stamp = saved.stamp;
+      if (saved.policy) {
+        const { paths, critical, profile } = saved.policy;
+        const policy = normalizeRuntime(input.workspace, paths, critical, profile === "project");
+        if (JSON.stringify(policy) !== JSON.stringify(saved.policy)) throw new Error();
+        initial = policy;
+      }
+    } catch {
+      return this.store.transaction(() => {
+        const task = this.store.create(input, this.mode);
+        this.store.event(task.id, "Padrão de execução indisponível. Inventário estrito mantido.", "warning");
+        return task;
+      });
+    }
+    return this.store.transaction(() => {
+      if (this.store.projectRuntime(key).stamp !== stamp || projectKey(input.workspace) !== key)
+        throw new HttpError(409, "O perfil ou projeto mudou. Confira a tarefa antes de criar.");
+      return this.store.create(input, this.mode, initial);
+    });
+  }
+
   async configureRuntime(id: string, input: {
+    scope?: ProfileScope; previewId?: string;
     attempt: number; generation: number; paths: string[]; critical: string[]; confirm: boolean;
   }) {
     const check = () => {
@@ -1336,13 +1462,27 @@ export class Scheduler {
     let policy: Task["runtimePolicy"];
     try {
       policy = input.paths.length || input.critical.length
-        ? normalizeRuntime(workspace, input.paths, input.critical) : null;
+        ? normalizeRuntime(workspace, input.paths, input.critical,
+          !!input.scope && [...input.paths, ...input.critical].some(name => !legacyName(name))) : null;
     } catch (error) {
       throw new HttpError(400, error instanceof Error ? redact(error.message) : "Perfil inválido.");
     }
     return this.store.transaction(() => {
       const current = check();
       const changed = validationPolicy(current) !== validationPolicy({ ...current, runtimePolicy: policy });
+      const key = input.scope ? projectKey(workspace) : "";
+      const saved = key ? this.store.projectRuntime(key) : undefined;
+      const desired = input.scope === "remember" ? policy : null;
+      const updateDefault = !!saved && input.scope !== "task" && JSON.stringify(saved.policy) !== JSON.stringify(desired);
+      const previewId = saved
+        ? hashText(JSON.stringify([key, id, input.attempt, input.generation, policy, input.scope, saved.stamp]))
+        : undefined;
+      if (input.confirm && saved && previewId !== input.previewId)
+        throw new HttpError(409, "A prévia do perfil mudou. Confira novamente antes de aplicar.");
+      if (input.confirm && updateDefault) {
+        this.store.saveProjectRuntime(key, desired);
+        this.store.event(id, desired ? "Padrão salvo para novas tarefas do projeto." : "Padrão de novas tarefas removido.");
+      }
       if (changed && input.confirm === true) {
         this.store.update(id, {
           runtimePolicy: policy, validationOutput: "", lastValidation: undefined, revalidation: undefined,
@@ -1350,10 +1490,12 @@ export class Scheduler {
           resume: buildCheckpoint({ ...current, validationOutput: "" }, "validation", "runtime_policy_changed"),
         });
         this.store.event(id, `Arquivos de execução: ${policy
-          ? `Muse Gateway v1; selecionados: ${policy.paths.join(", ") || "nenhum"}; críticos: ${policy.critical.join(", ") || "nenhum"}`
+          ? policy.profile === "project" ? `Perfil local v2 com ${policy.paths.length} arquivo(s)`
+            : `Muse Gateway v1; selecionados: ${policy.paths.join(", ") || "nenhum"}; críticos: ${policy.critical.join(", ") || "nenhum"}`
           : "perfil desativado"}. Nova validação necessária.`);
       }
-      return { policy, changed };
+      if (!input.scope) return { policy, changed };
+      return { policy, changed, updateDefault, previewId, previousDefault: saved?.policy ?? null };
     });
   }
 
@@ -1388,17 +1530,19 @@ export class Scheduler {
   private prepareVerifier(task: Task, validationOutput: string, refreshWindow = false,
     manual = task.status === "verifying" && !!task.verifier?.manual,
     review?: { invalid: number; transport: number; collections: number; collectionRounds?: number },
-    sessionMode: "new" | "continue" | "reconcile" = "new") {
+    sessionMode: "new" | "continue" | "reconcile" = "new",
+    guidance?: NonNullable<Task["verifier"]>["guidance"]) {
     const rounds = sessionMode === "reconcile" ? task.verifier?.rounds ?? 0 : (task.verifier?.rounds ?? 0) + 1;
     const reason = `Verificador independente acionado antes da conclusão (rodada ${rounds}).`;
     return this.store.transaction(() => {
       const current = this.store.get(task.id);
       const next = this.store.update(task.id, {
-        status: "verifying", reason, validationOutput,
+        status: "verifying", providerWait: undefined, reason, validationOutput,
         ...(refreshWindow ? { startedAt: Date.now(), lastActivityAt: Date.now() } : {}),
         verifier: sessionMode !== "new" && task.verifier ? {
           ...task.verifier,
           ...(sessionMode === "continue" ? {
+            guidance,
             promptId: `msg_${randomUUID().replaceAll("-", "")}`, dispatch: "prepared" as const,
           } : { dispatch: task.verifier.dispatch }),
           startedAt: Date.now(), endedAt: undefined,
@@ -1489,6 +1633,8 @@ export class Scheduler {
       if (snapshot.exists === false)
         throw Object.assign(new Error("Sessão do verificador não encontrada."), { diagnosticCause: "session_missing" });
       if (!snapshot.active && snapshot.outcome) {
+        if (snapshot.outcome === "failed" && snapshot.received && snapshot.promptReceived !== false && snapshot.providerLimit)
+          throw new ProviderBlocked(snapshot.providerLimit);
         if (snapshot.outcome !== "succeeded" || !snapshot.received || snapshot.promptReceived === false) {
           throw Object.assign(new Error("Sessão do verificador encerrada sem sucesso ou sem confirmação de entrega."),
             { diagnosticCause: snapshot.outcome !== "succeeded" ? "session_failed" : "not_confirmed" });
@@ -1522,13 +1668,13 @@ export class Scheduler {
       }
       return current;
     };
-    const pause = (reason: string, code: string, recoverable = false) => {
+    const pause = (reason: string, code: string, recoverable = false, provider?: ReturnType<typeof waitPlan>) => {
       const current = this.store.get(id);
       const preserveDispatch = code === "verifier_transport"
         && ["sending", "sent"].includes(current.verifier?.dispatch ?? "");
       this.store.transaction(() => {
         this.store.update(id, {
-          status: current.stopRequested ?? "paused", stopRequested: null, reason,
+          ...provider, status: current.stopRequested ?? "paused", stopRequested: null, reason,
           recoverable: current.stopRequested ? current.recoverable : recoverable,
           ...(!current.verifier?.verdict && !current.stopRequested ? {
             verifier: { ...current.verifier!, dispatch: preserveDispatch ? current.verifier!.dispatch : "done",
@@ -1610,6 +1756,7 @@ export class Scheduler {
               attempt: task.attempt, cycle: task.cycles, durationMs: performance.now() - started });
             return result;
           } catch (error) {
+            if (error instanceof ProviderBlocked) throw error;
             this.store.recordDiagnostic(id, { operation, result: "error", cause: diagnosticCause(error),
               phase: "verification", attempt: task.attempt, cycle: task.cycles, durationMs: performance.now() - started });
             check();
@@ -1629,6 +1776,8 @@ export class Scheduler {
         evidenceExclusions: task.evidenceExclusions?.filter(path => !task.runtimePolicy?.critical.includes(path)),
         revision: citationRevision,
         operationalPaths: Object.keys(observations ?? {}),
+        projectPaths: task.runtimePolicy?.profile === "project"
+          ? [...task.runtimePolicy.paths, ...task.runtimePolicy.critical] : undefined,
       };
       if (!this.adapter.sendText) throw new ConfigurationError("Adaptador sem suporte ao verificador.");
       for (;;) {
@@ -1636,16 +1785,40 @@ export class Scheduler {
         bundle.indexOffset = this.store.get(id).verifierIndexOffset ?? 0;
         const queueBefore = this.store.get(id).verifierPageQueue ?? [];
         const currentBatch = queueBefore.slice(0, 12);
+        const guidance = task.verifier?.guidance;
+        const finalRound = guidance === "final";
         bundle.needsPages = currentBatch.length ? currentBatch : undefined;
         activeOperation = "build_evidence";
         let delivery: ReturnType<typeof verifierEvidence>;
         let prompt: string;
         try {
           delivery = verifierEvidence(bundle);
+          // Automatic chunks of a single recovered request keep their exact batch sizes.
+          const retained = guidance && !bundle.indexOffset ? task.verifier?.supplemental ?? [] : [];
+          const supplemental = [...new Set([...currentBatch, ...retained])].slice(0, 12);
+          while (supplemental.length > currentBatch.length) {
+            try {
+              const candidate = verifierEvidence({ ...bundle, needsPages: supplemental });
+              if (candidate.counts.pending <= delivery.counts.pending) {
+                delivery = candidate;
+                bundle.needsPages = supplemental;
+                break;
+              }
+            } catch { /* Drop older optional pages until the requested batch fits. */ }
+            supplemental.pop();
+          }
+          task = this.store.update(id, { verifier: { ...task.verifier!, supplemental } });
           this.store.recordDiagnostic(id, { operation: "build_evidence", result: "ok", phase: "verification",
             attempt: task.attempt, cycle: task.cycles, detailCount: delivery.pages.length });
           activeOperation = "build_prompt";
           prompt = buildVerifierPrompt(bundle, delivery);
+          if (guidance) prompt += "\n" + ({
+            final: "Última rodada de decisão. Não solicite páginas. Emita um parecer válido com as provas presentes, sem dispensas.",
+            page: "Pedido inválido. Use apenas IDs do índice atual ou emita parecer.",
+            citation: "Referência inválida. Copie path e pageId do mesmo cabeçalho e um trecho literal da página entregue.",
+            format: "Formato inválido. Responda apenas com o objeto JSON do protocolo, sem Markdown.",
+            context: "Confira as páginas entregues. Não repita leituras já atendidas nesta revisão.",
+          })[guidance];
           this.store.recordDiagnostic(id, { operation: "build_prompt", result: "ok", phase: "verification",
             attempt: task.attempt, cycle: task.cycles, detailCount: delivery.pages.length });
         } catch {
@@ -1670,6 +1843,13 @@ export class Scheduler {
           check();
         }
         if (sessionMode !== "reconcile") {
+          activeOperation = "compare_workspace";
+          let beforeSend: ReturnType<typeof runtimeRevision>;
+          try { beforeSend = runtimeRevision(workspace, task.runtimePolicy); }
+          catch { throw new InventoryFailure("Não foi possível conferir o projeto antes do envio.", "workspace_read_error"); }
+          if (beforeSend.hash !== baseHash)
+            throw new InventoryFailure("O projeto mudou antes do envio ao revisor. Revalide a entrega.", "workspace_changed");
+          check();
           this.store.update(id, { verifierDispatchContextHash: dispatchContextHash,
             verifier: { ...state, dispatch: "sending" } });
           activeOperation = "send_prompt";
@@ -1688,6 +1868,7 @@ export class Scheduler {
           }
           check();
           this.store.update(id, { verifier: { ...state, dispatch: "sent" } });
+          this.store.event(id, `Revisor: ${delivery.pages.length} páginas enviadas, ${delivery.counts.pending} pendentes.`);
         }
         sessionMode = "continue";
         activeOperation = "poll_session";
@@ -1726,21 +1907,18 @@ export class Scheduler {
               if (queueBefore.length > currentBatch.length) {
                 throw new Error("Ainda há páginas solicitadas aguardando entrega.");
               }
-              const deliveredPages = pageStore.verifierDeliveredPages ?? [];
-              const cited = { ...delivery,
-                pages: [...new Map([...delivery.pages, ...deliveredPages].map(page => [page.id, page] as const)).values()] };
               const required = pageStore.verifierRequiredPageIds ?? [];
               const complete = !!pageStore.verifierIndexComplete && !pageStore.verifierEvidenceBlocked
                 && required.every(pageId => delivered.has(pageId));
               const accumulated = {
-                ...cited,
-                counts: { ...cited.counts, pending: complete ? 0 : 1 },
+                ...delivery,
+                counts: { ...delivery.counts, pending: complete ? 0 : 1 },
                 indexTruncated: !complete,
                 unindexedFiles: pageStore.verifierEvidenceBlocked ? 1 : complete ? 0 : 1,
                 nextIndex: complete ? undefined : "pending-review-context",
                 omissions: pageStore.verifierEvidenceBlocked
-                  ? [...cited.omissions, { path: "@protegido", reason: "Evidência obrigatória indisponível.", source: "capture" as const }]
-                  : cited.omissions,
+                  ? [...delivery.omissions, { path: "@protegido", reason: "Evidência obrigatória indisponível.", source: "capture" as const }]
+                  : delivery.omissions,
                 requiredExcerpts: required,
               };
               verdict = validateReferences(parsed, bundle, accumulated);
@@ -1788,13 +1966,19 @@ export class Scheduler {
         }
         if (activity) this.store.event(id, comparison + activity);
         if (needsPages) {
+          if (finalRound) return pause("O revisor pediu novas páginas na rodada final.", "verifier_no_progress");
+          let nextGuidance: "context" | "final" | "page" = "context";
           try {
             const knownDelivered = new Set(this.store.get(id).verifierDeliveredPageIds ?? []);
             const progressDelivery = { ...delivery, pages: [...delivery.pages,
               ...[...knownDelivered].filter(pageId => !delivery.pages.some(page => page.id === pageId))
                 .map(pageId => ({ id: pageId } as typeof delivery.pages[number]))] };
             const next = requestProgress(needsPages, progressDelivery, progress, task.maxEvidenceCollections);
-            if (next.pause) return pause(contextLimit, "verifier_no_progress");
+            if (next.pause) {
+              if (manual || !this.full(current) || next.noGain < (task.maxEvidenceCollections || 2))
+                return pause(contextLimit, "verifier_no_progress");
+              nextGuidance = "final";
+            }
             progress = next;
             bundle.indexOffset = next.indexOffset;
             if (!next.indexOffset) {
@@ -1808,9 +1992,13 @@ export class Scheduler {
               this.store.update(id, { verifierIndexOffset: next.indexOffset, verifierPageQueue: queueBefore.slice(currentBatch.length) });
               bundle.needsPages = undefined;
             }
-          } catch { return pause("Página solicitada fora do índice da revisão.", "verifier_page_invalid"); }
+          } catch {
+            if (manual || !this.full(current) || ++invalid >= (task.maxInvalidReviews || 3))
+              return pause("Página solicitada fora do índice da revisão.", "verifier_page_invalid");
+            nextGuidance = "page";
+          }
           task = this.prepareVerifier(current, current.validationOutput, false, manual,
-            { invalid, transport: transportErrors, collections: progress.noGain, collectionRounds: progress.rounds }, "continue");
+            { invalid, transport: transportErrors, collections: progress.noGain, collectionRounds: progress.rounds }, "continue", nextGuidance);
           sessionMode = "continue";
           continue;
         }
@@ -1827,6 +2015,7 @@ export class Scheduler {
         const settled = this.store.transaction(() => {
           const updated = this.store.update(id, {
             verifierPageQueue: [], verifierIndexOffset: 0,
+            ...(verdict ? { providerFailures: 0 } : {}),
             verifier: { ...current.verifier!, dispatch: "done", endedAt: Date.now(), verdict: outcome, reason: explanation,
               references: verdict?.references.map(({ path, pageId }) => ({ path: redact(path), pageId })) },
           });
@@ -1839,9 +2028,14 @@ export class Scheduler {
           return updated;
         });
         if (!verdict) {
+          if (finalRound) {
+            invalid++;
+            return pause("Parecer inválido na rodada final. " + explanation, "verifier_invalid_reviews");
+          }
           if (++invalid >= (task.maxInvalidReviews || 3)) return pause(`Verificador não produziu veredito válido após ${invalid} respostas inválidas. Último motivo: ${explanation}`, "verifier_invalid_reviews");
           task = this.prepareVerifier(settled, task.validationOutput, false, manual,
-            { invalid, transport: transportErrors, collections: progress.noGain, collectionRounds: progress.rounds }, "continue");
+            { invalid, transport: transportErrors, collections: progress.noGain, collectionRounds: progress.rounds }, "continue",
+            invalidReason.startsWith("Referência") ? "citation" : "format");
           sessionMode = "continue";
           continue;
         }
@@ -1853,7 +2047,8 @@ export class Scheduler {
           const page = citedPage(ref, delivery.pages, citationRevision, false);
           return page ? `${ref.path} #${page.id}` : ref.path;
         });
-        const changes = filterPublicDiffs(reviewDiffs(bundle.diffs) ?? detail?.diffs ?? []).diffs.map(d =>
+        const changes = filterPublicDiffs(reviewDiffs(bundle.diffs) ?? detail?.diffs ?? [],
+          bundle.operationalPaths, bundle.projectPaths).diffs.map(d =>
           `${d.file} (${d.status}, +${d.additions}/-${d.deletions})`).join(", ");
         if (manual) {
           // "Somente verificação": the operator asked for a review, not for
@@ -1882,6 +2077,10 @@ export class Scheduler {
         const limitReason = this.limit(current);
         return pause(current.reason === "Interrupção solicitada; aguardando confirmação." ? "Verificação interrompida." : current.reason,
           limitReason ? "limit" : "verifier_interrupted");
+      }
+      if (error instanceof ProviderBlocked) {
+        const plan = waitPlan(current, error.limit, "verification", this.full(current) && !manual && !!hash);
+        return pause(plan.reason, "provider_" + error.limit.kind, false, plan);
       }
       if (error instanceof InventoryFailure) {
         if (current.lastValidation && task.validationCommand && error.code === "workspace_read_error") {

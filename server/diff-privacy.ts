@@ -1,4 +1,5 @@
 import { sensitive } from "./supervised-files";
+import { permittedRuntimeName } from "./runtime-policy";
 import { MUSE_RUNTIME_FILES } from "../shared/types";
 
 /**
@@ -111,7 +112,6 @@ export function protectedDiffPath(path: string): boolean {
 }
 
 function operationalSet(paths: readonly string[] | undefined): Set<string> {
-  // Somente os dois nomes conhecidos, exatos e case-sensitive.
   return new Set((paths ?? []).filter(entry => OPERATIONAL_DIFF_PATHS.includes(entry)));
 }
 
@@ -305,8 +305,9 @@ function analyzePatch(patch: string, file: string): PatchRefs {
   return refs;
 }
 
-export function classifyDiff(diff: DiffLike, operationalPaths?: readonly string[]): DiffPrivacy {
+export function classifyDiff(diff: DiffLike, operationalPaths?: readonly string[], projectPaths?: readonly string[]): DiffPrivacy {
   const operationalPathsSet = operationalSet(operationalPaths);
+  for (const name of projectPaths ?? []) if (permittedRuntimeName(name)) operationalPathsSet.add(name);
   const file = normalizeDiffPath(diff?.file);
   const patch = typeof diff?.patch === "string" ? diff.patch : "";
   const empty = !patch.trim();
@@ -350,7 +351,7 @@ export function classifyDiff(diff: DiffLike, operationalPaths?: readonly string[
   const mixed = refs.invalid || refs.symlink || (isRename && !safeRename)
     || (others.length > 0 && (!safePair || refs.sections > 1));
   // Dispensa só para modificação do nome operacional exato.
-  const waivableOperational = operational && !mixed && !isRename && !creation && !deletion;
+  const waivableOperational = operational && !refs.binary && !mixed && !isRename && !creation && !deletion;
   const base = {
     protected: isProtected, operational, waivableOperational,
     binary: refs.binary, empty, mixed, creation, deletion, rename: isRename,

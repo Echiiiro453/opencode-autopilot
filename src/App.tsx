@@ -1,4 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import type { ProfileScope } from "../shared/runtime-names";
+import { ProjectRuntimeFields } from "./runtime-policy-ui";
 import { createPortal } from "react-dom";
 import {
   Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Bot, Check, CheckCircle2, ChevronRight,
@@ -6,6 +8,7 @@ import {
   ListTodo, LoaderCircle, MessageSquare, Pause, Play, Plus, Radio, RefreshCw, Search, Settings2, ShieldAlert, ShieldCheck,
   Square, Terminal, User, Wallet, X, Zap,
 } from "lucide-react";
+import { ProviderWait, TaskActivity } from "./task-activity";
 import type { AgentOption, AuditEvent, DiffView, ModelOption, OpenCodeOptions, PermissionView, RuntimePolicy, SessionMessageView, Snapshot, Task, TaskLimits, TaskSessionDetail, TaskStatus } from "../shared/types";
 import { SESSION_EXPORT_MAX_BYTES, SESSION_EXPORT_SIZE_ERROR, type ParsedSessionExport } from "../shared/session-export";
 import { Commands, StageOptions, Supervised } from "./Supervised";
@@ -369,7 +372,7 @@ export function App() {
               <div className="table-toolbar"><div className="filters">{[["all", "Todas"], ["running", "Em execução"], ["verifying", "Verificando"], ["pending", "Na fila"], ["paused", "Pausadas"], ["failed", "Falharam"], ["completed", "Concluídas"], ["cancelled", "Canceladas"]].map(([id, label]) => <button key={id} onClick={() => setFilter(id)} aria-pressed={filter === id} className={filter === id ? "selected" : ""}>{label}</button>)}</div><label className="search"><Search size={15} /><input aria-label="Buscar tarefa" placeholder="Buscar tarefa" value={search} onChange={e => setSearch(e.target.value)} /></label></div>
               {ordered.length ? <div className="task-list">{ordered.map(task => <button className="task-row" key={task.id} onClick={() => setSelected(task.id)}>
                 <span className={`task-icon ${task.status}`}>{task.status === "completed" ? <Check size={19} /> : active.includes(task) ? <LoaderCircle className="spin" size={19} /> : <Terminal size={19} />}</span>
-                <div className="task-info"><strong>{task.title}</strong><span><FolderGit2 size={12} />{folder(task.workspace)}<span className="separator">·</span>Tentativa {task.attempt}/{task.maxAttempts || "∞"}<span className="separator">·</span>{task.autonomy === "supervised" ? "Supervisionada" : "Autonomia total"}{(task.cycles ?? 0) > 0 && <> · {task.cycles} ciclo(s)</>}{task.dependsOnTaskId && <> · Etapa encadeada</>}{task.nextAttemptAt && task.nextAttemptAt > Date.now() && <> · retry {time(task.nextAttemptAt)}</>}</span></div><div className="task-row-end"><Badge status={task.status} /><ArrowUpRight size={16} /></div>
+                <div className="task-info"><strong>{task.title}</strong><span><FolderGit2 size={12} />{folder(task.workspace)}<span className="separator">·</span>Tentativa {task.attempt}/{task.maxAttempts || "∞"}<span className="separator">·</span>{task.autonomy === "supervised" ? "Supervisionada" : "Autonomia total"}{(task.cycles ?? 0) > 0 && <> · {task.cycles} ciclo(s)</>}{task.dependsOnTaskId && <> · Etapa encadeada</>}{task.providerWait && <> · {task.providerWait.kind === "quota" ? "Cota" : "Limite temporário"} até {time(task.providerWait.until)}</>}{task.nextAttemptAt && task.nextAttemptAt > Date.now() && <> · retry {time(task.nextAttemptAt)}</>}</span></div><div className="task-row-end"><Badge status={task.status} /><ArrowUpRight size={16} /></div>
               </button>)}</div> : <div className="empty-state"><div className="empty-art"><span /><ListTodo size={28} /><span /></div><h3>{tasks.length ? "Nenhuma tarefa por aqui" : !state ? "Aguardando o servidor do Autopilot" : "Todo grande projeto começa com uma tarefa."}</h3><p>{tasks.length ? "Experimente outra busca ou outro filtro." : !state ? offline ? "Não foi possível conectar. A fila aparece assim que o servidor responder." : "A fila de tarefas aparece assim que a conexão abrir." : "Adicione um objetivo e deixe o Autopilot cuidar da fila, dos limites e do acompanhamento."}</p>{!tasks.length && <button className="button secondary" disabled={!state} onClick={() => setCreating(true)}><Plus size={15} /> Criar primeira tarefa</button>}<div className="empty-caption"><ShieldCheck size={13} /> Você define o objetivo e os limites.</div></div>}
               <div className="panel-footer"><span><span className="status-dot online" /> Checkpoints persistidos em SQLite</span><span>1 sessão por vez</span></div>
             </section>
@@ -411,7 +414,7 @@ export function App() {
     </div>
     {creating && state && <CreateTask root={state.workspaceRoot} allowAny={state.allowAnyWorkspace} mode={state.mode} onClose={() => setCreating(false)} onCreated={id => { setCreating(false); setQueueId(id); setView(id ? "supervised" : "queue"); setFilter("all"); }} />}
     {/* A chave reinicia abas, avisos e leitura da sessão a cada tarefa aberta, evitando que estados de uma tarefa valem para outra. */}
-    {selectedTask && <TaskDetail key={selectedTask.id} task={selectedTask} onClose={() => setSelected(undefined)} busy={busy} onAction={action} />}
+    {selectedTask && <TaskDetail events={state?.events ?? []} key={selectedTask.id} task={selectedTask} onClose={() => setSelected(undefined)} busy={busy} onAction={action} />}
   </div>;
 }
 
@@ -726,12 +729,17 @@ function Diff({ diff }: { diff: DiffView }) {
     <pre>{diff.patch ? lines.map((line, index) => <span key={index} className={tone(line)}>{line}{"\n"}</span>) : "O OpenCode não enviou o conteúdo desta alteração."}</pre>{allLines.length > lines.length && <p className="form-hint">Diff truncado na exibição: mostrando {lines.length} de {allLines.length} linhas.</p>}</article>;
 }
 
-interface RuntimePreview {
+interface RuntimeResult {
+  policy: RuntimePolicy | null; changed: boolean; updateDefault: boolean;
+  previewId: string; previousDefault: RuntimePolicy | null;
+}
+interface RuntimePreview extends RuntimeResult {
+  scope: ProfileScope;
   policy: RuntimePolicy | null; changed: boolean;
   attempt: number; generation: number; paths: RuntimeFile[]; critical: RuntimeFile[];
 }
 
-function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: () => void; busy: boolean; onAction: (path: string) => Promise<string> }) {
+function TaskDetail({ task, events, onClose, busy, onAction }: { task: Task; events: AuditEvent[]; onClose: () => void; busy: boolean; onAction: (path: string) => Promise<string> }) {
   const [tab, setTab] = useState<TabId>("result");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -754,6 +762,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
   const [runtimeDialogOpen, setRuntimeDialogOpen] = useState(false);
   const [runtimePaths, setRuntimePaths] = useState<RuntimeFile[]>([]);
   const [runtimeCritical, setRuntimeCritical] = useState<RuntimeFile[]>([]);
+  const [runtimeScope, setRuntimeScope] = useState<ProfileScope>("task");
   const [runtimePreview, setRuntimePreview] = useState<RuntimePreview>();
   const [newSessionDialogOpen, setNewSessionDialogOpen] = useState(false);
   const [resumeDialogError, setResumeDialogError] = useState("");
@@ -771,7 +780,8 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
   const counts: Record<TabId, number> = { result: 0, chat: session?.messages.length ?? 0, changes: session?.diffs.length ?? 0, permissions: pending.length };
   const automatic = isActive(task) || pending.length > 0;
   const messages = session ? [...session.messages].sort((a, b) => a.createdAt - b.createdAt) : [];
-  const canResumeByPhase = task.status === "paused" && !task.stopRequested && task.mode === "opencode";
+  const fullResume = task.autonomy !== "supervised" && task.mode === "opencode";
+  const canResumeByPhase = !task.providerWait && task.status === "paused" && !task.stopRequested && task.mode === "opencode";
   const resumePlanForTask = resumePlan?.taskId === task.id ? resumePlan : undefined;
   const resumeDisabled = busy || savingLimits || savingSelection || resumeBusy || resumePlanLoading;
   const hasResumeSession = Boolean(task.sessionId && task.dispatch === "sent");
@@ -875,6 +885,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
   }
   function openRuntimeDialog() {
     if (resumeBusy || !resumePlanForTask) return;
+    setRuntimeScope("task");
     setRuntimePaths(runtimeFilesOnly(task.runtimePolicy?.paths));
     setRuntimeCritical(runtimeFilesOnly(task.runtimePolicy?.critical));
     setRuntimePreview(undefined);
@@ -894,10 +905,10 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
     resumeInFlight.current = true;
     setResumeBusy(true); setResumeDialogError(""); setError(""); setNotice("");
     try {
-      const result = await post<{ policy: RuntimePolicy | null; changed: boolean }>(
+      const result = await post<RuntimeResult>(
         `/api/tasks/${encodeURIComponent(task.id)}/runtime-policy`,
-        { attempt: plan.attempt, generation: plan.generation, paths, critical, confirm: false });
-      setRuntimePreview({ ...result, attempt: plan.attempt, generation: plan.generation, paths, critical });
+        { attempt: plan.attempt, generation: plan.generation, paths, critical, scope: runtimeScope, confirm: false });
+      setRuntimePreview({ ...result, scope: runtimeScope, attempt: plan.attempt, generation: plan.generation, paths, critical });
     } catch (e) {
       setRuntimePreview(undefined);
       setResumeDialogError((e as Error).message);
@@ -909,16 +920,16 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
   }
   async function applyRuntime() {
     const preview = runtimePreview;
-    if (!preview?.changed || resumeInFlight.current || resumeBusy || busy) return;
+    if (!preview || !(preview.changed || preview.updateDefault) || resumeInFlight.current || resumeBusy || busy) return;
     resumeInFlight.current = true;
     setResumeBusy(true); setResumeDialogError(""); setError(""); setNotice("");
     try {
-      const result = await post<{ policy: RuntimePolicy | null; changed: boolean }>(
+      const result = await post<RuntimeResult>(
         `/api/tasks/${encodeURIComponent(task.id)}/runtime-policy`,
-        { attempt: preview.attempt, generation: preview.generation, paths: preview.paths, critical: preview.critical, confirm: true });
+        { attempt: preview.attempt, generation: preview.generation, paths: preview.paths, critical: preview.critical, scope: preview.scope, previewId: preview.previewId, confirm: true });
       setRuntimeDialogOpen(false);
       setRuntimePreview(undefined);
-      setNotice(result.policy
+      setNotice(!result.changed ? "Padrão de novas tarefas atualizado. As provas atuais foram mantidas." : result.policy
         ? "Arquivos de execução aplicados. A prova de validação anterior foi invalidada: valide novamente antes da revisão."
         : "Perfil de arquivos de execução desativado. A prova de validação anterior foi invalidada: valide novamente antes da revisão.");
       refresh();
@@ -1083,7 +1094,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
       <h3>Validação</h3><pre>{task.validationCommand ? `$ ${task.validationCommand}\n\n${task.validationOutput || "Ainda não executada."}` : task.autonomy === "supervised" ? "Nenhum comando determinístico configurado." : "Nenhum comando configurado: na autonomia total o teste do projeto é descoberto ao concluir."}</pre>
       </>}
     </div>
-    <div role="tabpanel" id={`${ids}-panel-chat`} aria-labelledby={`${ids}-tab-chat`} tabIndex={0} className="tab-panel" hidden={tab !== "chat"}>{tab === "chat" && (session ? <>
+    <div role="tabpanel" id={`${ids}-panel-chat`} aria-labelledby={`${ids}-tab-chat`} tabIndex={0} className="tab-panel" hidden={tab !== "chat"}>{tab === "chat" && <TaskActivity task={task} events={events} session={session} />}{tab === "chat" && (session ? <>
       {session.messagesTruncated && <div className="notice" role="status">Conversa longa: mostrando apenas as mensagens públicas mais recentes.</div>}
       {messages.length
         ? <ol className="conversation">{messages.map(message => <li key={message.id} className={`message ${message.role}`}><div className="message-meta">{message.role === "user" ? <User size={13} /> : <Bot size={13} />}<strong>{message.role === "user" ? "Você" : "Agente"}</strong><time>{time(message.createdAt)}</time></div><p>{message.text || "(mensagem sem texto)"}</p></li>)}</ol>
@@ -1104,6 +1115,7 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
           <div className="permission-actions"><button className="button primary" disabled={!!replying} onClick={() => void reply(request, "once")}>{replying === request.id ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}{replying === request.id ? "Enviando…" : "Aprovar uma vez"}</button><button className="button danger" disabled={!!replying} onClick={() => void reply(request, "reject")}><X size={14} />Rejeitar</button></div></li>)}</ul></>
         : <PanelState icon={<ShieldCheck size={26} />} title="Nenhuma autorização pendente." text={task.mode === "demo" ? "No modo demo nenhuma permissão é solicitada: a tarefa é simulada." : "Quando o agente pedir permissão para executar uma ação, o pedido aparece aqui e no próprio OpenCode."} />}
     </> : <SessionState error={sessionError} retry={refresh} />)}</div>
+    {task.providerWait && <ProviderWait task={task} disabled={busy} suspend={() => void run(`/api/tasks/${task.id}/suspend-wait`)} />}
     {canResumeByPhase && <section className={`notice ${resumePlanForTask?.checkpointStale || resumePlanForTask?.workspaceChanged || resumePlanForTask?.workspaceError || divergence ? "error" : ""}`} aria-label="Retomada por fase" aria-busy={resumePlanLoading || resumeBusy || undefined} style={{ alignItems: "flex-start", flexWrap: "wrap" }}>
       <div style={{ flex: "1 1 280px", minWidth: 0 }}>
         <strong>Retomada por fase</strong>
@@ -1129,8 +1141,9 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "flex-end" }}>
         {resumePlanForTask ? <>
           {(resumePlanForTask.recommendation === "continue" || resumePlanForTask.recommendation === "repair") && renderPlanAction("continue", "Continuar de onde parou", true)}
-          {resumePlanForTask.recommendation === "verify_only" && <ReviewButton primary action={planAction("verify_only")} busy={resumeDisabled} onClick={() => void runResumePhase("verify_only")} />}
-          {resumePlanForTask.recommendation === "validate_only" && renderPlanAction("validate_only", "Repetir somente a validação", true)}
+          {fullResume && ["verify_only", "validate_only"].includes(resumePlanForTask.recommendation) && renderPlanAction("continue", "Continuar em piloto automático", true)}
+          {resumePlanForTask.recommendation === "verify_only" && <ReviewButton primary={!fullResume} action={planAction("verify_only")} busy={resumeDisabled} onClick={() => void runResumePhase("verify_only")} />}
+          {resumePlanForTask.recommendation === "validate_only" && renderPlanAction("validate_only", "Repetir somente a validação", !fullResume)}
           {resumePlanForTask.recommendation === "configure_validation" && renderPlanAction("configure_validation", "Configurar validação", true)}
           {resumePlanForTask.recommendation === "new_session" && renderPlanAction("new_session", "Iniciar nova sessão", true)}
           {(resumePlanForTask.recommendation === "reconcile" || resumePlanForTask.recommendation === "none") && <button type="button" className="button secondary" disabled title={continueAction?.reason || lastResumeReason || "Continuar não está disponível nesta prévia."}>Continuar de onde parou</button>}
@@ -1147,7 +1160,8 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
       </div>
     </section>}
     {error && <div className="notice error" role="alert">{error}<button aria-label="Fechar aviso" onClick={() => setError("")}><X size={16} /></button></div>}
-    <div className="modal-footer detail-actions"><a className="button secondary" href={`/api/tasks/${task.id}/report`} download><ArrowDownToLine size={15} />Relatório</a><DebugExport taskId={task.id} /><div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "flex-end" }}>{["paused", "failed"].includes(task.status) && <button type="button" className={`button ${canResumeByPhase ? "secondary" : "primary"}`} disabled={busy || savingLimits || resumeBusy || resumePlanLoading || !!task.stopRequested || (task.maxAttempts > 0 && task.attempt >= task.maxAttempts)} title={task.maxAttempts > 0 && task.attempt >= task.maxAttempts ? "Limite de tentativas atingido." : undefined} onClick={() => void run(`/api/tasks/${task.id}/retry`)}><Play size={14} />Nova tentativa</button>}{(isActive(task) || ["pending", "paused"].includes(task.status)) && <button type="button" className="button danger" disabled={busy || savingLimits || resumeBusy || !!task.stopRequested} onClick={() => void run(`/api/tasks/${task.id}/cancel`)}><Square size={13} />{task.stopRequested ? "Interrompendo…" : "Cancelar"}</button>}</div></div>
+    <div className="modal-footer detail-actions"><a className="button secondary" href={`/api/tasks/${task.id}/report`} download><ArrowDownToLine size={15} />Relatório</a><DebugExport taskId={task.id} /><div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "flex-end" }}>
+      {!task.providerWait && ["paused", "failed"].includes(task.status) && <button type="button" className={`button ${canResumeByPhase ? "secondary" : "primary"}`} disabled={busy || savingLimits || resumeBusy || resumePlanLoading || !!task.stopRequested || (task.maxAttempts > 0 && task.attempt >= task.maxAttempts)} title={task.maxAttempts > 0 && task.attempt >= task.maxAttempts ? "Limite de tentativas atingido." : undefined} onClick={() => void run(`/api/tasks/${task.id}/retry`)}><Play size={14} />Nova tentativa</button>}{(isActive(task) || ["pending", "paused"].includes(task.status)) && <button type="button" className="button danger" disabled={busy || savingLimits || resumeBusy || !!task.stopRequested} onClick={() => void run(`/api/tasks/${task.id}/cancel`)}><Square size={13} />{task.stopRequested ? "Interrompendo…" : "Cancelar"}</button>}</div></div>
     {validationDialogOpen && <Dialog onClose={() => { if (!resumeBusy) setValidationDialogOpen(false); }} busy={resumeBusy} label={validationLabel}>
       <div className="modal-heading"><div><span className="eyebrow">RETOMADA POR FASE</span><h2 id={validationLabel}>Configurar validação</h2><p>Defina o comando determinístico usado para provar a conclusão desta tarefa pausada.</p></div><button type="button" className="icon-button" aria-label="Fechar" disabled={resumeBusy} onClick={() => setValidationDialogOpen(false)}><X size={20} /></button></div>
       <form onSubmit={saveValidation}>
@@ -1160,10 +1174,18 @@ function TaskDetail({ task, onClose, busy, onAction }: { task: Task; onClose: ()
     {runtimeDialogOpen && <Dialog onClose={() => { if (!resumeBusy) setRuntimeDialogOpen(false); }} busy={resumeBusy} label={runtimeLabel}>
       <div className="modal-heading"><div><span className="eyebrow">SOMENTE MODO CLÁSSICO</span><h2 id={runtimeLabel}>Arquivos de execução</h2><p className="break">Projeto: {task.workspace}</p><RuntimePolicySummary policy={task.runtimePolicy} /></div><button type="button" className="icon-button" aria-label="Fechar" disabled={resumeBusy} onClick={() => setRuntimeDialogOpen(false)}><X size={20} /></button></div>
       <form onSubmit={previewRuntime}>
+        <ProjectRuntimeFields paths={runtimePaths} scope={runtimeScope} disabled={resumeBusy}
+          onScope={value => { setRuntimeScope(value); setRuntimePreview(undefined); }}
+          onAdd={name => { setRuntimePaths([...runtimePaths, name]); setRuntimePreview(undefined); setResumeDialogError(""); }} />
         <RuntimePolicyFields paths={runtimePaths} critical={runtimeCritical} disabled={resumeBusy} onChange={(paths, critical) => { setRuntimePaths(paths); setRuntimeCritical(critical); setRuntimePreview(undefined); setResumeDialogError(""); }} />
+        {runtimePreview?.updateDefault && <div className="notice" style={{display: "grid"}}>
+          <div>Padrão anterior para novas tarefas</div><RuntimePolicySummary policy={runtimePreview.previousDefault} />
+          <strong>{runtimePreview.scope === "remember" && runtimePreview.policy
+            ? "A seleção substituirá o padrão para novas tarefas neste projeto." : "O padrão para novas tarefas será removido."}</strong>
+        </div>}
         {runtimePreview && <RuntimePreviewSummary policy={runtimePreview.policy} changed={runtimePreview.changed} />}
         {resumeDialogError && <div className="notice error" role="alert">{resumeDialogError}</div>}
-        <div className="modal-footer"><button type="button" className="button secondary" disabled={resumeBusy} onClick={() => setRuntimeDialogOpen(false)}>Voltar</button><button className="button secondary" disabled={resumeBusy || !resumePlanForTask}>{resumeBusy ? <LoaderCircle size={16} className="spin" /> : <Check size={16} />}{resumeBusy ? "Conferindo…" : "Conferir prévia"}</button><button type="button" className="button primary" disabled={resumeBusy || !runtimePreview?.changed} onClick={() => void applyRuntime()}>{resumeBusy ? <LoaderCircle size={16} className="spin" /> : <Check size={16} />}{resumeBusy ? "Aplicando…" : "Aplicar arquivos de execução"}</button></div>
+        <div className="modal-footer" style={{flexWrap: "wrap"}}><button type="button" className="button secondary" disabled={resumeBusy} onClick={() => setRuntimeDialogOpen(false)}>Voltar</button><button className="button secondary" disabled={resumeBusy || !resumePlanForTask}>{resumeBusy ? <LoaderCircle size={16} className="spin" /> : <Check size={16} />}{resumeBusy ? "Conferindo…" : "Conferir prévia"}</button><button type="button" className="button primary" disabled={resumeBusy || !(runtimePreview?.changed || runtimePreview?.updateDefault)} onClick={() => void applyRuntime()}>{resumeBusy ? <LoaderCircle size={16} className="spin" /> : <Check size={16} />}{resumeBusy ? "Aplicando…" : "Aplicar arquivos de execução"}</button></div>
       </form>
     </Dialog>}
     {newSessionDialogOpen && <Dialog onClose={() => { if (!resumeBusy) setNewSessionDialogOpen(false); }} busy={resumeBusy} label={newSessionLabel}>

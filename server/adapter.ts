@@ -1,3 +1,5 @@
+import { terminalTurn, cycleId, type ProviderLimit } from "./provider-limit";
+import { publicActivity } from "./public-activity";
 import { OpenCode } from "@opencode/client";
 import { Service } from "@opencode/client/service";
 import type { PermissionRequest } from "@opencode/client";
@@ -44,6 +46,8 @@ export {
 export type { PublicDiffFilterResult } from "./opencode-public";
 
 export interface SessionSnapshot {
+  providerLimit?: ProviderLimit;
+  turnUnconfirmed?: boolean;
   exists?: boolean;
   promptReceived?: boolean;
   latestResult?: string;
@@ -355,7 +359,7 @@ export class OpenCodeAdapter implements Adapter {
   async continue(task: Task, text: string) {
     // Deterministic prompt id per cycle: a retried send after a crash does
     // not enqueue the same instruction twice.
-    const id = `msg_autopilot_${task.id.replaceAll("-", "")}_${task.attempt}_${task.cycles ?? 0}`;
+    const id = cycleId(task);
     await this.call(client => client.session.prompt({
       sessionID: task.sessionId!,
       id,
@@ -444,9 +448,13 @@ export class OpenCodeAdapter implements Adapter {
         costAvailable: messages.data.some(m => m.type === "assistant" && typeof m.cost === "number"),
       };
     }
+    const busy = !!active[sessionID] || inbox.length > 0 || jobs.length > 0;
+    const failure = !busy && info.outcome === "failed"
+      ? await terminalTurn(messages, task, cursor => client.message.list({ sessionID, cursor, limit: 100, order: "desc" }, request()))
+      : {};
     return {
-      ...supervised,
-      active: !!active[sessionID] || inbox.length > 0 || jobs.length > 0,
+      ...supervised, ...failure,
+      active: busy,
       received,
       outcome: info.outcome,
       tokens: info.tokens.input + info.tokens.output + info.tokens.reasoning + info.tokens.cache.read + info.tokens.cache.write,
@@ -479,9 +487,10 @@ export class OpenCodeAdapter implements Adapter {
       ]);
       // Projeção pública: diffs protegidos/operacionais/mistos são retidos
       // aqui; os originais seguem associados em privado para o verificador.
-      const projectedDiffs = projectDiffs(diffs, task.runtimePolicy?.paths);
+      const projectedDiffs = projectDiffs(diffs, task.runtimePolicy?.paths, task.runtimePolicy?.profile === "project" ? [...task.runtimePolicy.paths, ...task.runtimePolicy.critical] : undefined);
       return {
         messages: publicMessages(messages.data),
+        activity: publicActivity(messages.data),
         permissions: permissions.map(projectPermission),
         diffs: projectedDiffs,
         awaitingForms: forms.length > 0,

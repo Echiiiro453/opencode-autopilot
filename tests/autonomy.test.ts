@@ -1,3 +1,8 @@
+import { classifyLimit, currentLimit, cycleId, terminalTurn, waitPlan } from '../server/provider-limit';
+import { publicActivity } from '../server/public-activity';
+import { ProviderWait, TaskActivity } from '../src/task-activity';
+import type { SessionMessageInfo } from '@opencode/client';
+
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -846,6 +851,311 @@ async function pausaInvalida(t: TestContext, patch: Partial<NewTask> = {}) {
   await waitFor('pausa da revisão', () => s.task().status === 'paused');
   return s;
 }
+
+test('AUTO continuar com prova válida volta ao reparo na sessão original depois do veto', async t => {
+  const s = await pausaInvalida(t, {validationCommand: 'node -e "console.log(123)"'});
+  const before = s.task();
+  s.adapter.verifierReply = () => ({latestResult: rejection});
+  await phase(s, before.id, 'continue');
+  await waitFor('reparo autônomo', () => s.adapter.continued.length > 0);
+  assert.equal(s.adapter.continued.length, 1);
+  assert.equal(s.adapter.continued[0].task.sessionId, before.sessionId);
+  assert.match(s.adapter.continued[0].text, /Teste o caso vazio/);
+  assert.equal(validacoes(s.store, before.id), 1);
+  assert.equal(s.task().verifier?.manual, false);
+  s.adapter.snapshot = finished('reparo1');
+  s.adapter.verifierReply = () => ({ latestResult: approval });
+  await s.scheduler.tick();
+  await waitFor('conclusão após reparo', () => s.task().status === 'completed');
+  assert.equal(validacoes(s.store, before.id), 2);
+  assert.equal(s.task().attempt, before.attempt);
+});
+
+test('AUTO retomada de sessão também conserva autonomia após veto', async t => {
+  const s = await pausaInvalida(t);
+  s.adapter.verifierReply = () => ({latestResult: rejection});
+  await s.scheduler.resumeTask(s.task().id);
+  await waitFor('reparo na sessão', () => s.adapter.continued.length === 1);
+  assert.equal(s.adapter.continued[0].task.sessionId, s.executor.sessionId);
+});
+
+test('AUTO última rodada usa as mesmas provas e exige voto válido', async t => {
+  const s = await verifying(t, {maxEvidenceCollections: 2});
+  let calls = 0;
+  s.adapter.verifierReply = () => ({ latestResult: ++calls === 3 ? approval : JSON.stringify({ needsPages: ['RESULT_PAGE_ID'] }) });
+  await s.scheduler.tick();
+  await waitFor('rodada final', () => ['completed','paused'].includes(s.task().status));
+  assert.equal(s.task().status, 'completed', s.task().reason);
+  assert.equal(calls, 3);
+  assert.match([...s.adapter.prompts.values()].at(-1)!, /Última rodada de decisão/);
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('AUTO sem decisão mesmo após orientação encerra coleta sem aprovação nem reparo', async t => {
+  const s = await verifying(t, {maxEvidenceCollections: 2});
+  s.adapter.verifierReply = () => ({ latestResult: JSON.stringify({ needsPages: ['RESULT_PAGE_ID'] }) });
+  await s.scheduler.tick();
+  await waitFor('pausa limitada', () => s.task().status === 'paused');
+  assert.equal(s.task().resume?.pauseCode, 'verifier_no_progress');
+  assert.equal(s.adapter.prompts.size, 3);
+  assert.equal(s.adapter.continued.length, 0);
+});
+
+test('AUTO pedido de ID desconhecido recebe orientação sem ler caminho livre', async t => {
+  const s = await verifying(t);
+  let calls = 0;
+  s.adapter.verifierReply = () => ({ latestResult: ++calls === 1 ? JSON.stringify({needsPages:['f'.repeat(64)]}) : approval });
+  await s.scheduler.tick();
+  await waitFor('nova resposta', () => ['completed','paused'].includes(s.task().status));
+  assert.equal(s.task().status, 'completed');
+  assert.match([...s.adapter.prompts.values()].at(-1)!, /Pedido inválido/);
+});
+
+const quota = { kind: 'quota' as const, retryAfterMs: 420000 };
+async function blockedProvider(t: TestContext, autonomy: 'full'|'supervised' = 'full') {
+  const s = await setup(t);
+  const {id} = addTask(s.store, {autonomy, maxAttempts: 0, maxCycles: 10, maxRuntimeMinutes: 480});
+  const executor = await launch(s);
+  s.adapter.snapshot = snap({active:false, outcome:'failed', activityKey:'limite', providerLimit:quota, tokens:74});
+  await s.scheduler.tick();
+  return {...s, executor, id, task: () => s.store.get(id)};
+}
+function advanceWait(s: Setup, id: string) {
+  const task = s.store.get(id);
+  assert.ok(task.providerWait && task.resume);
+  s.store.update(id, { providerWait: {...task.providerWait, until: Date.now() - 1},
+    resume: {...task.resume, generation: (task.generation ?? 0)+1} });
+}
+
+test('AUTO cota resiste a 221 ticks, reinício e corrida sem recriar executor', async t => {
+  const start = Date.now();
+  const s = await blockedProvider(t);
+  assert.equal(s.task().status,'paused');
+  assert.ok(s.task().providerWait!.until >= start + 420000);
+  for (let i=0; i<221; i++) await s.scheduler.tick();
+  assert.equal(s.adapter.created.length, 1);
+  assert.equal(s.adapter.continued.length, 0);
+  assert.throws(() => s.scheduler.retry(s.id), {status:409});
+  await assert.rejects(s.scheduler.resumeTask(s.id), {status:409});
+  const scheduler = new Scheduler(s.store, s.adapter, 'opencode', s.root);
+  advanceWait(s, s.id);
+  scheduler.pauseAll();
+  await scheduler.tick();
+  assert.equal(s.adapter.continued.length, 0);
+  scheduler.resumeQueue();
+  await Promise.all([scheduler.tick(), scheduler.tick()]);
+  assert.equal(s.adapter.continued.length, 1);
+  assert.equal(s.adapter.continued[0].task.sessionId,s.executor.sessionId);
+  assert.equal(s.task().attempt,1);
+  assert.equal(s.task().tokens,74);
+  assert.equal(s.task().startedAt,s.executor.startedAt);
+  assert.equal(s.task().providerWait,undefined);
+  await scheduler.tick();
+  assert.equal(s.task().status,'running');
+  s.adapter.snapshot = finished('sucesso');
+  await scheduler.tick();
+  assert.equal(s.task().status,'completed');
+  assert.equal(s.task().providerFailures,0);
+});
+
+test('AUTO cota do revisor repete só a revisão com prova válida e prazo preservado', async t => {
+  const s = await verifying(t, { validationCommand:'node -e "console.log(7)"' });
+  s.adapter.verifierReply = () => ({outcome:'failed', providerLimit:quota});
+  await s.scheduler.tick();
+  await waitFor('cota do revisor', () => s.task().status === 'paused');
+  const before = s.task();
+  assert.equal(before.providerWait?.phase, 'verification');
+  assert.equal(before.resume?.review?.transportErrors, 0);
+  advanceWait(s,before.id);
+  s.adapter.verifierReply = () => ({latestResult:approval});
+  await s.scheduler.tick();
+  await waitFor('retomada do revisor', () => s.task().status !== 'verifying');
+  assert.equal(s.task().status, 'completed', s.task().reason);
+  assert.equal(s.task().startedAt,before.startedAt);
+  assert.equal(s.adapter.continued.length,0);
+  assert.equal(validacoes(s.store,before.id),1);
+});
+
+test('AUTO alteração na espera do revisor invalida a retomada automática', async t => {
+  const s = await verifying(t);
+  s.adapter.verifierReply = () => ({outcome:'failed', providerLimit:quota});
+  await s.scheduler.tick();
+  await waitFor('aguardando provedor', () => !!s.task().providerWait);
+  advanceWait(s,s.task().id);
+  await writeFile(join(s.root,'proj','origem.ts'),'// alterado');
+  await s.scheduler.tick();
+  assert.equal(s.task().status,'paused');
+  assert.equal(s.task().providerWait,undefined);
+  assert.equal(s.adapter.created.length,2);
+  assert.match(s.task().reason,/mudou/);
+});
+
+test('AUTO cancelar durante inspeção impede envio e não reabre a espera', async t => {
+  const s = await blockedProvider(t);
+  advanceWait(s,s.id);
+  s.adapter.onPoll = async () => s.scheduler.stopTask(s.id);
+  await s.scheduler.tick();
+  assert.equal(s.task().status,'cancelled');
+  assert.equal(s.task().providerWait,undefined);
+  assert.equal(s.adapter.continued.length,0);
+});
+
+test('AUTO fim do prazo ou sessão alterada não disparam continuação', async t => {
+  for (const expired of [true,false]) {
+    const s = await blockedProvider(t);
+    if (expired) s.store.update(s.id,{startedAt:1});
+    else s.adapter.snapshot = finished('alterado');
+    advanceWait(s,s.id);
+    await s.scheduler.tick();
+    assert.equal(s.task().status,'paused');
+    assert.equal(s.task().providerWait,undefined);
+    assert.equal(s.adapter.continued.length,0);
+  }
+});
+
+test('AUTO cota não aumenta autorização supervisionada nem produz tentativas ilimitadas', async t => {
+  const s = await blockedProvider(t,'supervised');
+  assert.equal(s.task().providerWait,undefined);
+  assert.equal(s.task().status,'paused');
+  assert.equal(waitPlan({...s.task(),providerFailures:4},quota,'execution',true).providerWait,undefined);
+  assert.equal(waitPlan(s.task(),{kind:'auth'},'execution',true).providerWait,undefined);
+  assert.equal(waitPlan(s.task(),{kind:'rate'},'execution',true).providerWait?.kind,'rate');
+});
+
+test('AUTO somente falha do turno certo gera espera, 429 genérico não comprova cota', async t => {
+  const s = await blockedProvider(t);
+  const task = s.task();
+  const raw = {type:'APIError', message:'insufficient_quota',status:429,retryAfterMs:990000};
+  const input = {type:'user',id:task.promptId,text:'quota exceeded'};
+  const failure = {type:'assistant',error:raw};
+  const read = (data:unknown[], current=task) => currentLimit(data as SessionMessageInfo[],current);
+  assert.equal(read([failure,input])?.kind,'quota');
+  assert.equal(read([failure,input])?.retryAfterMs,990000);
+  assert.equal(read([{type:'assistant',content:[]},failure,input]),undefined);
+  assert.equal(read([input,failure]),undefined);
+  assert.equal(read([failure,{...input,id:'outro'}]),undefined);
+  const next = {...task,cycleSent:true,cycles:2};
+  assert.equal(read([failure,{...input,id:cycleId(next)}],next)?.kind,'quota');
+  assert.equal(classifyLimit({...raw,status:401})?.kind,'auth');
+  assert.equal(classifyLimit({...raw,message:'Busy'})?.kind,'rate');
+  assert.equal(classifyLimit({type:'network',message:'timeout'}),undefined);
+});
+
+test('AUTO turno longo confirma o prompt e combina apenas erros terminais atuais', async t => {
+  const s = await blockedProvider(t);
+  const task = s.task();
+  const data = [
+    {type:'idle', outcome:'failed', error:{type:'gateway', message:'falha'}},
+    {type:'assistant', error:{type:'APIError', message:'insufficient_quota', status:429}},
+    ...Array(98).fill({type:'assistant',content:[]}),
+  ] as SessionMessageInfo[];
+  const page = {data, cursor:{next:'older'}};
+  const result = await terminalTurn(page,task,async cursor => {
+    assert.equal(cursor,'older');
+    return {data:[{type:'user',id:task.promptId}] as SessionMessageInfo[],cursor:{}};
+  });
+  assert.equal(result.providerLimit?.kind,'quota');
+  assert.equal((await terminalTurn(page,task,async () => page)).turnUnconfirmed,true);
+  assert.equal(waitPlan({...task,maxCycles:1,cycles:1},quota,'execution',true).providerWait,undefined);
+  assert.equal(waitPlan({...task,maxRuntimeMinutes:1},quota,'verification',true).providerWait,undefined);
+});
+
+test('AUTO conversa filtra raciocínio, dados da ferramenta e eventos de outra tarefa', async t => {
+  const s = await blockedProvider(t);
+  const secret = 'CHAVE_PRIVADA_457';
+  const data = [{type:'assistant',content:[{type:'reasoning',text:secret},
+    {type:'tool',time:{created:12},name:'bash',state:{status:'completed',input:{command:secret},metadata:{exit:1},content:[secret]}},
+    {type:'tool',time:{created:13},name:secret,state:{status:'running'}}]},
+    {type:'compaction',status:'completed',time:{created:14},summary:secret}];
+  const activity = publicActivity(data as unknown as SessionMessageInfo[]);
+  assert.equal(activity.length,3);
+  assert.ok(!JSON.stringify(activity).includes(secret));
+  const html = renderToStaticMarkup(createElement(TaskActivity, {task:s.task(),session:{...emptySessionDetail(),activity},
+    events:[{id:1,at:10,taskId:'outro',level:'info',message:'Verificador aprovou'},
+      {id:2,at:11,taskId:s.id,level:'warning',message:'Verificador reprovou: '+secret}]}));
+  assert.match(html,/Revisor vetou/);
+  assert.doesNotMatch(html,/Revisor aprovou/);
+  assert.match(html,/Compactação de contexto/);
+  assert.match(html,/saída 1/);
+  assert.ok(!html.includes(secret));
+  const wait = renderToStaticMarkup(createElement(ProviderWait, {task:s.task(), suspend:()=>{},disabled:false}));
+  assert.match(wait,/Aguardando cota/);
+  assert.match(wait,/Suspender retomada/);
+});
+
+test('AUTO gateway com erro genérico não abre centenas de sessões sem diagnóstico', async t => {
+  const s = await setup(t);
+  const {id} = addTask(s.store, {maxAttempts:0});
+  s.adapter.snapshot = snap({active:false,outcome:'failed',error:'erro desconhecido'});
+  for (let i=0;i<3;i++) {
+    s.store.update(id,{nextAttemptAt:null});
+    await launch(s);
+    await s.scheduler.tick();
+  }
+  await s.scheduler.tick();
+  assert.equal(s.adapter.created.length,3);
+  assert.equal(s.store.get(id).resume?.pauseCode,'repeated_session_failure');
+  assert.equal(s.store.get(id).providerWait,undefined);
+});
+
+test('AUTO comando de teste vira categoria e código de saída sem argumentos', () => {
+  const cmd = [{type:'assistant',content:[{type:'tool',time:{created:99},name:'shell',
+    state:{status:'completed',input:{command:'python -B -m pytest --token=SEGREDO'},metadata:{exitCode:0}}}]}];
+  assert.deepEqual(publicActivity(cmd as unknown as SessionMessageInfo[]),
+    [{at:99,action:'Execução de testes',status:'Concluída',exit:0}]);
+});
+
+test('AUTO quatro esperas consecutivas no máximo e nenhuma troca de executor', async t => {
+  const s = await blockedProvider(t);
+  for (let i=1; i<=4; i++) {
+    assert.equal(s.task().providerWait?.count, i);
+    advanceWait(s,s.id);
+    await s.scheduler.tick();
+    s.adapter.snapshot = {...s.adapter.snapshot, activityKey:'falha-' + i};
+    await s.scheduler.tick();
+  }
+  assert.equal(s.task().providerWait,undefined);
+  assert.equal(s.task().status,'paused');
+  assert.equal(s.task().attempt,1);
+  assert.equal(s.adapter.continued.length,4);
+  assert.equal(s.adapter.created.length,1);
+});
+
+test('AUTO espera não liga a revisão automática no modo somente verificação', async t => {
+  const s = await pausaInvalida(t);
+  s.adapter.verifierReply = () => ({outcome:'failed',providerLimit:quota});
+  await phase(s,s.task().id,'verify_only');
+  await waitFor('pausa manual mantida',()=> s.task().status==='paused');
+  assert.equal(s.task().providerWait,undefined);
+  assert.equal(s.task().resume?.pauseCode,'provider_quota');
+  assert.equal(s.adapter.continued.length,0);
+});
+
+test('AUTO espera persiste ao fechar e reabrir o arquivo SQLite', async t => {
+  const s = await setup(t);
+  const file = join(s.root,'estado','espera.sqlite');
+  const store = new Store(file);
+  const scheduler = new Scheduler(store,s.adapter,'opencode',s.root);
+  const {id} = addTask(store, {maxAttempts:0});
+  await scheduler.tick();
+  s.adapter.snapshot = snap({active:false, outcome:'failed', activityKey:'limite', providerLimit:quota, tokens:88});
+  await scheduler.tick();
+  const before = store.get(id);
+  assert.ok(before.providerWait);
+  store.close();
+  const reopened = new Store(file);
+  try {
+    const after = new Scheduler(reopened,s.adapter,'opencode',s.root);
+    await after.tick();
+    assert.deepEqual(reopened.get(id).providerWait,before.providerWait);
+    assert.equal(s.adapter.continued.length,0);
+    advanceWait({...s,store:reopened,scheduler:after},id);
+    await after.tick();
+    assert.equal(reopened.get(id).sessionId,before.sessionId);
+    assert.equal(reopened.get(id).tokens,88);
+    assert.equal(s.adapter.continued.length,1);
+  } finally { reopened.close(); }
+});
 
 test('R01/R8: pausa do revisor mantém executor e reutiliza validação válida', async t => {
   const s = await pausaInvalida(t, { validationCommand: 'node -e "console.log(12345)"', maxInvalidReviews: 3 });
@@ -2007,4 +2317,34 @@ test('RUNTIME-P0-22 saída bruta de validação redigida em reparo, retry, state
   assert.equal(JSON.stringify(sent).includes(marker), false, 'Telegram sem marcador');
   assert.ok(s.store.get(task.id).validationOutput.includes(marker),
     'armazenamento privado original não foi mutado pela vista');
+});
+
+for (const changedSource of [false, true]) test('Perfil do projeto durante C→D, mudança de fonte = ' + changedSource, async t => {
+  const s = await pausaInvalida(t, { maxAttempts: 0 });
+  const { id, sessionId, attempt } = s.task();
+  const root = join(s.root, 'proj');
+  const journal = join(root, 'turns_journal.jsonl');
+  await writeFile(journal, '{}');
+  await writeFile(join(root, 'server.py'), 'antes');
+  const input = { ...runtimeInput(s.task(), [...p0Paths, 'turns_journal.jsonl']), scope: 'task' as const, confirm: false };
+  const preview = await s.scheduler.configureRuntime(id, input);
+  assert.ok(preview.previewId);
+  await s.scheduler.configureRuntime(id, { ...input, confirm: true, previewId: preview.previewId });
+  s.scheduler.configureValidation(id, 'node -e "console.log(12345)"');
+  await validarManual(s, id, 1);
+  await writeFile(journal, 'depois');
+  assert.equal((await plan(s, id)).recommendation, 'verify_only');
+  s.adapter.verifierReply = () => ({ latestResult: approval });
+  s.adapter.onPoll = async task => {
+    if (task.supervisionRole !== 'verifier') return;
+    await writeFile(journal, 'outra rodada');
+    if (changedSource) await writeFile(join(root, 'server.py'), 'depois');
+  };
+  await phase(s, id, 'verify_only');
+  await waitFor('decisão final', () => ['completed', 'paused'].includes(s.task().status));
+  assert.equal(s.task().status, changedSource ? 'paused' : 'completed');
+  assert.equal(s.task().sessionId, sessionId);
+  assert.equal(s.task().attempt, attempt);
+  assert.equal(s.adapter.continued.length, 0);
+  assert.equal(validacoes(s.store, id), 1);
 });

@@ -318,7 +318,8 @@ export function planResume(task: Task, context: RevisionContext = {}): ResumePla
       reasons.push(task.verifier?.verdict === "approved"
         ? "Revisão já aprovada; nenhuma retomada pendente."
         : "Entrega concluída; nenhuma retomada pendente.");
-    } else if (task.runtimePolicy && task.runtimePolicy.version !== 1) {
+    } else if (task.runtimePolicy && !(task.runtimePolicy.version === 1 && task.runtimePolicy.profile === "muse-gateway"
+      || task.runtimePolicy.version === 2 && task.runtimePolicy.profile === "project")) {
       recommendation = "reconcile";
       reasons.push("Versão do perfil incompatível. Confirme ou desative Arquivos de execução e valide novamente.");
     } else if (validationRequired && !task.validationCommand) {

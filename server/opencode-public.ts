@@ -174,20 +174,20 @@ export interface PublicDiffFilterResult<T extends DiffLike> {
  */
 export function filterPublicDiffs<T extends DiffLike>(
   diffs: readonly T[],
-  operationalPaths?: readonly string[],
+  operationalPaths?: readonly string[], projectPaths?: readonly string[],
 ): PublicDiffFilterResult<T> {
-  const safe = diffs.filter(diff => classifyDiff(diff, operationalPaths).safe)
+  const safe = diffs.filter(diff => classifyDiff(diff, operationalPaths, projectPaths).safe)
     .map(diff => ({ ...diff, patch: redact(diff.patch) }));
   originals.set(safe, originals.get(diffs as object) ?? diffs as unknown as FileDiffInfo[]);
   return { diffs: safe, withheld: diffs.length - safe.length };
 }
 
-export function projectDiffs(diffs: FileDiffInfo[], operationalPaths?: readonly string[]): DiffView[] {
+export function projectDiffs(diffs: FileDiffInfo[], operationalPaths?: readonly string[], projectPaths?: readonly string[]): DiffView[] {
   const views: DiffView[] = [];
   let budget = MAX_TOTAL_PATCH_TEXT;
   // Retidos não consomem orçamento público; os originais completos seguem
   // associados em privado para o verificador bloquear/dispensar.
-  for (const diff of filterPublicDiffs(diffs, operationalPaths).diffs.slice(0, MAX_DIFFS)) {
+  for (const diff of filterPublicDiffs(diffs, operationalPaths, projectPaths).diffs.slice(0, MAX_DIFFS)) {
     if (budget <= 0) break;
     const patch = cap(diff.patch, Math.min(MAX_PATCH_TEXT, budget));
     budget -= patch.length;

@@ -2,6 +2,8 @@ export type TaskStatus = "pending" | "running" | "validating" | "verifying" | "c
 
 export interface VerifierState {
   manual?: boolean;
+  guidance?: "final" | "page" | "citation" | "format" | "context";
+  supplemental?: string[];
   references?: { path: string; pageId?: string }[];
   evidence?: { revision: string; pending: number; waived: number; exclusions: { path: string; source: "config" }[] };
   sessionId: string;
@@ -130,7 +132,7 @@ export const MUSE_RUNTIME_FILES = ["cookies-muse.txt", "metrics_history.jsonl"] 
 export interface RuntimePolicy {
   /** Unknown persisted versions stay readable but cannot authorize tolerance. */
   version: number;
-  profile: "muse-gateway";
+  profile: "muse-gateway" | "project";
   root: string;
   paths: string[];
   critical: string[];
@@ -230,6 +232,10 @@ export interface Task {
   cycles?: number;
   /** Backoff da próxima tentativa automática (epoch ms), quando houver. */
   nextAttemptAt?: number | null;
+  cycleSent?: boolean;
+  providerFailures?: number;
+  consecutiveSessionFailures?: number;
+  providerWait?: { phase: "execution" | "verification"; until: number; kind: "quota" | "rate" | "auth"; count: number };
   /** Contexto da tentativa anterior entregue à próxima sessão automática. */
   retryContext?: string;
   /** Pausa recuperável automaticamente (entrega/conexão), não decisão do usuário. */
@@ -316,6 +322,7 @@ export interface DiffView {
 }
 
 export interface TaskSessionDetail {
+  activity?: { at: number; action: string; status: string; exit?: number }[];
   messages: SessionMessageView[];
   permissions: PermissionView[];
   diffs: DiffView[];

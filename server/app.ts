@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { ServerResponse } from "node:http";
 import { MUSE_RUNTIME_FILES, verifierSummary, type Snapshot, type Task } from "../shared/types";
+import { MAX_RUNTIME_NAMES, runtimeName } from "../shared/runtime-names";
 import { caseSummary, commandSummary, excerpt, redact, sensitive } from "./supervised-files";
 import { reportedUsage } from "../shared/supervised";
 import type { Store } from "./store";
@@ -129,13 +130,12 @@ const instructionSchema = z.object({
 // Arquivos de execução (seção 6): somente o operador, em tarefa clássica
 // pausada, pela mesma proteção local/origem da rota de validação. A criação
 // de tarefa não aceita runtimePolicy (taskSchema é strict e não o declara).
-// confirm=false é prévia sem escrita; confirm=true aplica; as duas listas
-// vazias desativam o perfil. Somente os dois literais na raiz são aceitos:
-// sem campo livre, sem diretórios e sem variantes.
+// confirm=false é prévia sem escrita; confirm=true aplica; sem scope mantém
+// integralmente o contrato legado.
 const runtimeFileSchema = z.enum(MUSE_RUNTIME_FILES);
 const runtimeFileListSchema = z.array(runtimeFileSchema).max(2)
   .refine(values => new Set(values).size === values.length, "Arquivo repetido.");
-const runtimePolicySchema = z.object({
+const legacyRuntimeSchema = z.object({
   attempt: z.number().int().min(0),
   generation: z.number().int().min(0),
   paths: runtimeFileListSchema,
@@ -145,6 +145,15 @@ const runtimePolicySchema = z.object({
   message: "Selecione ao menos um arquivo volátil ou deixe as duas listas vazias para desativar o perfil.",
   path: ["paths"],
 });
+const projectFileList = z.array(z.string().max(96).refine(runtimeName)).max(MAX_RUNTIME_NAMES)
+  .refine(names => new Set(names).size === names.length, "Arquivo repetido.");
+const projectRuntimeSchema = z.object({
+  attempt: z.number().int().nonnegative(), generation: z.number().int().nonnegative(),
+  paths: projectFileList, critical: projectFileList, scope: z.enum(["task", "remember", "forget"]),
+  confirm: z.boolean(), previewId: z.string().regex(/^[a-f0-9]{32}$/).optional(),
+}).strict().refine(input => input.paths.length > 0 || !input.critical.length)
+  .refine(input => !input.confirm || !!input.previewId);
+const runtimePolicySchema = z.union([legacyRuntimeSchema, projectRuntimeSchema]);
 
 /**
  * Vista pública da tarefa: observationsB/binding/hashes são metadado
@@ -172,7 +181,7 @@ function publicTask(task: Task): Task {
       validationOutput: clean(item.validationOutput),
     })),
     verifier: task.verifier ? {
-      ...task.verifier, reason: clean(task.verifier.reason),
+      ...task.verifier, supplemental: undefined, reason: clean(task.verifier.reason),
       references: task.verifier.references?.map(ref => ({ ...ref, path: redact(ref.path) })),
     } : task.verifier,
     verifierPageQueue: undefined,
@@ -212,9 +221,9 @@ function publicTask(task: Task): Task {
 }
 
 /** Nomes sensíveis da política nunca são nomeados no relatório baixável. */
-function omitSensitivePolicyNames(text: string): string {
+function omitSensitivePolicyNames(text: string, task: Task): string {
   let result = text;
-  for (const name of MUSE_RUNTIME_FILES) {
+  for (const name of new Set([...MUSE_RUNTIME_FILES, ...(task.runtimePolicy?.paths ?? []), ...(task.runtimePolicy?.critical ?? [])])) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     result = result.replace(new RegExp(escaped, "gi"), "[arquivo sensível omitido]");
   }
@@ -383,7 +392,7 @@ export function createApp(store: Store, scheduler: Scheduler) {
         throw error;
       }
     }
-    res.status(201).json(store.create({ ...input, workspace }, scheduler.mode));
+    res.status(201).json(scheduler.createWithRuntime({ ...input, workspace }));
   });
   app.get("/api/opencode/options", async (_req, res) => {
     if (!scheduler.adapter.options) {
@@ -405,7 +414,8 @@ export function createApp(store: Store, scheduler: Scheduler) {
     }
     try {
       const detail = await scheduler.adapter.sessionDetail(task);
-      const filtered = filterPublicDiffs(detail.diffs ?? [], task.runtimePolicy?.paths);
+      const filtered = filterPublicDiffs(detail.diffs ?? [], task.runtimePolicy?.paths,
+        task.runtimePolicy?.profile === "project" ? [...task.runtimePolicy.paths, ...task.runtimePolicy.critical] : undefined);
       res.json({
         ...detail,
         diffs: filtered.diffs,
@@ -434,6 +444,12 @@ export function createApp(store: Store, scheduler: Scheduler) {
     store.event(task.id, reply === "once"
       ? `Permissão aprovada uma vez pelo usuário${safeAction}.`
       : `Permissão rejeitada pelo usuário${safeAction}.`, reply === "once" ? "info" : "warning");
+    res.json({ ok: true });
+  });
+  app.post("/api/tasks/:id/suspend-wait", (req, res) => {
+    const task = store.get(req.params.id);
+    if (task.status !== "paused" || !task.providerWait) throw new HttpError(409, "A espera já terminou.");
+    scheduler.stopTask(task.id, "paused");
     res.json({ ok: true });
   });
   app.post("/api/tasks/:id/cancel", (req, res) => {
@@ -560,7 +576,7 @@ export function createApp(store: Store, scheduler: Scheduler) {
     ].map(redact).join("\n\n");
     // Comparisons/observações e motivos podem nomear arquivos voláteis;
     // nomes sensíveis da política nunca saem no relatório baixável.
-    const sanitizedReport = omitSensitivePolicyNames(report)
+    const sanitizedReport = omitSensitivePolicyNames(report, task)
       + ((store.get(task.id).generation ?? 0) !== generationStart ? "\n\nPrévia possivelmente vencida; atualize." : "");
     res.setHeader("Content-Disposition", `attachment; filename="autopilot-${task.id}.md"`);
     res.type("text/markdown").send(sanitizedReport);

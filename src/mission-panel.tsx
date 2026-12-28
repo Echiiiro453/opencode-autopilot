@@ -10,7 +10,7 @@ export const museRules = [
   "Histórico longo mantém o formato e o pedido seguinte recupera os fatos após sucesso ou falha | muse/bridge.py#_flatten,compaction,format | tests/test_compaction_http.py#previous_response_id | tests/test_sessao_longa_ensaio.py#formato,ensaio_90",
 ].join("\n");
 const labels = {met:"Comprovado",gap:"Corrigir",evidence:"Falta prova"};
-type Overview = {started?:number;history:{cycle:number;round:number;rows:{id:string;status:keyof typeof labels;count:number}[]}[]};
+type Overview = {started?:number;history:{cycle:number;round:number;excerpts?:number;rows:{id:string;status:keyof typeof labels;count:number}[]}[]};
 type Props = {task:Task; load:(path:string,signal:AbortSignal)=>Promise<Overview>;
   save:(rules:string,generation:number)=>Promise<void>};
 
@@ -48,8 +48,13 @@ export function MissionPanel({task,load,save}:Props) {
   if (task.mode !== "opencode") return <p>O progresso por requisito está disponível em sessões reais.</p>;
   return <section style={{overflowWrap:"anywhere",display:"grid",gap:12,minWidth:0}}>
     <h3>Progresso por requisito</h3>
+    {task.verifier?.matrixDecision==="evidence" && task.verifier.reason &&
+      <details><summary>O que falta comprovar</summary>
+        <div style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{task.verifier.reason}</div>
+      </details>}
     {titles.length ? <>
       <p>{last ? "Último parecer · ciclo "+last.cycle+" · revisão "+last.round+" · "+last.rows.filter(r=>r.status==="met").length+" de "+titles.length+" comprovados" : "Aguardando o primeiro parecer válido."}</p>
+      {last?.excerpts !== undefined && <small>Trechos complementares entregues na última revisão · {last.excerpts}</small>}
       {data?.started && <small>Base de comparação desde {new Date(data.started).toLocaleString("pt-BR")}. Cada revisão confere novamente as provas.</small>}
       {titles.map((title,i)=>{
         const id="R"+(i+1), row=last?.rows.find(r=>r.id===id);

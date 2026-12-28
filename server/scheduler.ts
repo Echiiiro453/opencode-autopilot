@@ -1870,7 +1870,7 @@ export class Scheduler {
           activeOperation = "build_prompt";
           prompt = buildVerifierPrompt(bundle, delivery, finalRound);
           if (mission && finalRound) prompt += "\nConfira as fontes atuais e as saídas disponíveis. Reprove se o material atual for insuficiente.";
-          if (mission && guidance === "citation") prompt += "\nInclua checks para todos os requisitos. Cada met exige um índice de citação literal de sua própria @fonte ou @extra. A aprovação exige citação de validacao.txt.";
+          if (mission && guidance === "citation") prompt += "\nInclua checks para todos os requisitos. Cada met exige um índice de citação literal de sua própria @fonte, @extra ou @bloco. A aprovação exige citação de validacao.txt.";
           if (guidance && guidance !== "final") prompt += "\n" + ({
             page: "Pedido inválido. Use apenas IDs do índice atual ou emita parecer.",
             citation: "Referência inválida. Copie path e pageId do mesmo cabeçalho e um trecho literal da página entregue.",
@@ -2126,13 +2126,15 @@ export class Scheduler {
         }
         const outcome = verdict ? verdict.approved ? "approved" : "rejected" : "invalid";
         const explanation = verdict ? redact(verdict.justification) : invalidReason;
+        const details = proofOnly && verdict ? verdict.gaps.slice(0,12)
+          .map((g,i)=>(i+1)+". "+redact(g).slice(0,700)).join("\n") : "";
         let stalled = false;
         const settled = this.store.transaction(() => {
-          if (mission && verdict?.checks) stalled = rememberVote(this.store, current, mission, verdict.checks);
+          if (mission && verdict?.checks) stalled = rememberVote(this.store, current, mission, verdict.checks, current.verifierDeliveredPages);
           const updated = this.store.update(id, {
             verifierPageQueue: [], verifierIndexOffset: 0,
             ...(verdict ? { providerFailures: 0 } : {}),
-            verifier: { ...current.verifier!, dispatch: "done", endedAt: Date.now(), verdict: outcome, reason: explanation,
+            verifier: { ...current.verifier!, dispatch: "done", endedAt: Date.now(), verdict: outcome, reason: details ? explanation+"\n\n"+details : explanation,
               matrixDecision: !mission || !verdict ? undefined : proofOnly ? "evidence" : defect ? "gap" : "other",
               references: verdict?.references.map(({ path, pageId }) => ({ path: redact(path), pageId })) },
           });

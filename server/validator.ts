@@ -133,6 +133,9 @@ export async function validateSeries(command: string, cwd: string, signal: Abort
     || commands.some(s => !s.trim() || s.includes("\r") || s.trim().startsWith("@checks-v1")))
     return { ok:false, exitCode:null, output:"Lista de validação inválida. Use de 1 a 10 linhas após @checks-v1." };
   const started = Date.now();
+  // Divide a bounded transcript between the authorized steps. Leave room for
+  // headers and redaction so a six-command run fits in one validation page.
+  const transcriptLimit = Math.min(2400, Math.floor(13200 / commands.length));
   const reports: string[] = [];
   const series: NonNullable<ValidationResult["series"]> = { planned:commands.length, steps:[] };
   const cases: TestCase[] = [];
@@ -145,7 +148,7 @@ export async function validateSeries(command: string, cwd: string, signal: Abort
     const output = status ? "Linhas de estado observadas (nomes omitidos) " +
       Math.max(0,result.output.trim().split(/\r?\n/).filter(Boolean).length - 1) : result.output;
     reports.push("[" + (i+1) + "/" + commands.length + "] saída " + (result.exitCode ?? "indefinida")
-      + " · " + result.durationMs + " ms\n" + (output.length > 1150 ? "[trecho final] " : "") + output.slice(-1150));
+      + " · " + result.durationMs + " ms\n" + (output.length > transcriptLimit ? "[trecho final] " : "") + output.slice(-transcriptLimit));
     casesTruncated ||= !!result.casesTruncated;
     for (const item of status ? [] : result.cases ?? []) {
       if (cases.length >= 4000 || (size += item.name.length) > 128000) { casesTruncated = true; break; }

@@ -1,3 +1,4 @@
+import { selectBlocks, type Fragment } from "./mission-blocks";
 import { lstatSync } from "node:fs";
 import type { Task } from "../shared/types";
 import type { ProjectRevision } from "../shared/supervised";
@@ -12,10 +13,10 @@ type Item = { id: string; title: string; paths: string[] };
 type Source = { path: string; anchors: string[] };
 export type Finding = { id: string; status: "met" | "gap" | "evidence"; refs: number[] };
 type Row = { id: string; status: Finding["status"]; binding: string; count: number };
-type Entry = { round: number; cycle: number; signature: string; evidence: string; rows: Row[] };
+type Entry = { excerpts?: string[]; round: number; cycle: number; signature: string; evidence: string; rows: Row[] };
 type Base = { path: string; hash: string; lines: string[] };
 type Book = { key: string; started: number; base: Base[]; history: Entry[] };
-type Material = { path: string; text: string; body: string };
+type Material = { blocks?: Fragment[]; path: string; text: string; body: string };
 export type Mission = {
   items: Item[]; sources: Material[]; instruction: string; book: Book; bindings: string[];
   evidence: string;
@@ -76,7 +77,7 @@ export function missionOverview(store: Store, task: Task) {
   if (!task.missionRules) return { history: [] };
   const book = load(store, task);
   return { started: book?.started, history: (book?.history ?? []).map(h => ({
-    cycle: h.cycle, round: h.round, rows: h.rows.map(({ id, status, count }) => ({id,status,count})),
+    cycle: h.cycle, round: h.round, excerpts:h.excerpts?.length, rows: h.rows.map(({ id, status, count }) => ({id,status,count})),
   })) };
 }
 
@@ -119,42 +120,6 @@ export function pendingProof(store: Store, task: Task): string[] {
   return last.rows.filter(r=>r.status === "evidence").map(r=>r.id);
 }
 
-// Select other hits, assertions, and the continuation of a clipped function.
-// Only look at redacted lines from the same verified, explicitly allowed file.
-function expand(lines: string[], seen: Set<number>, anchors: string[], titles: string[], limit: number) {
-  const words = [...new Set(titles.join(" ").toLowerCase().match(/[a-z0-9_]{5,}/g) ?? [])].slice(0,32);
-  const terms = anchors.map(s=>s.toLowerCase());
-  const candidates: {index:number; rank:number}[] = [];
-  for (let i=0; i<lines.length; i++) {
-    if (seen.has(i) || !lines[i].trim()) continue;
-    const s=lines[i].toLowerCase();
-    const hit=terms.some(t=>s.includes(t));
-    const test=/^\s*(?:async )?(?:def test_|test\(|it\(|function test)/.test(s);
-    const assertion=/\b(assert\w*|expect|should)\b/.test(s);
-    const rank=(hit?8:0)+(test?4:0)+(assertion?2:0)+(seen.has(i-1)?3:0)
-      +(words.some(w=>s.includes(w))?3:0);
-    if (rank) candidates.push({index:i,rank});
-  }
-  candidates.sort((a,b)=>b.rank-a.rank || a.index-b.index);
-  const out:string[]=[];
-  let room=limit;
-  for (const {index} of candidates.slice(0,512)) {
-    if (room < 120) break;
-    if (seen.has(index)) continue;
-    const start=Math.max(0,index-4);
-    let contiguous=false, used=0;
-    for (let n=start;n<lines.length && n<index+60;n++) {
-      if (seen.has(n)) { contiguous=false; continue; }
-      const line=lines[n].length>700 ? lines[n].slice(0,700)+" […]" : lines[n];
-      const piece=(contiguous ? "" : "[… L"+(n+1)+" …]\n")+line+"\n";
-      if (piece.length>room || used+piece.length>3200) break;
-      out.push(piece);
-      seen.add(n); contiguous=true; room-=piece.length; used+=piece.length;
-    }
-  }
-  return out.join("").trim();
-}
-
 export function prepareMission(store: Store, task: Task, root: string, inventory: ProjectRevision,
   focusIds: string[] = task.verifier?.evidenceFocus ?? []): Mission | undefined {
   if (!task.missionRules) return;
@@ -163,7 +128,10 @@ export function prepareMission(store: Store, task: Task, root: string, inventory
   const book: Book = saved ?? { key: key(task), started: Date.now(), base: [], history: [] };
   const read = changeSet(undefined, inventory, root).read;
   const sources: Material[] = [];
-  const focusItems = items.filter(item => focusIds.includes(item.id));
+  const bindings = items.map(item => digest(item.paths.map(path => [path,inventory.files[path]?.hash])));
+  const evidence = digest(bindings);
+  const seen = new Set(book.history.filter(h=>h.evidence===evidence).flatMap(h=>h.excerpts ?? []));
+  const focusItems = focusIds.length ? items.filter(item => focusIds.includes(item.id)) : items;
   const focusPaths = new Set(focusItems.flatMap(item=>item.paths));
   const extraLimit = Math.min(12000, Math.floor(48000 / Math.max(1,focusPaths.size)));
   const cumulative: string[] = [];
@@ -203,11 +171,13 @@ export function prepareMission(store: Store, task: Task, root: string, inventory
       text:`Fonte atual conferida contra o inventário. Recorte parcial de ${path}. Termos ausentes: ${missing.join(", ") || "nenhum"}.\n${body}` });
     if (focusPaths.has(path)) {
       const titles = focusItems.filter(i=>i.paths.includes(path)).map(i=>i.title);
-      const extra = expand(lines,emitted,anchors,titles,extraLimit);
-      if (extra) sources.push({path:"@extra/"+path,body:extra,text:extra});
+      const {selected, optional}=selectBlocks(path,lines,emitted,anchors,titles,seen,extraLimit,
+        Math.floor(48/focusPaths.size),task.objective+"\n"+(task.instructionsMarkdown ?? ""), !focusIds.length);
+      const extra=selected.map(b=>"[… L"+b.first+" …]\n"+b.body).join("\n");
+      if (extra) sources.push({path:"@extra/"+path,body:extra,text:extra,blocks:selected});
+      for(const b of optional) sources.push({path:"@bloco/"+path,body:b.body,text:b.body,blocks:[b]});
     }
   }
-  const bindings = items.map(item => digest(item.paths.map(path => [path,inventory.files[path].hash])));
   const matrix = items.map((item,i) => {
     const previous = book.history.at(-1)?.rows.find(r => r.id === item.id);
     const prior = !previous ? "sem parecer" : previous.binding === bindings[i] ? previous.status : "fontes alteradas, rever";
@@ -217,12 +187,12 @@ export function prepareMission(store: Store, task: Task, root: string, inventory
     "Matriz de revisão. Os estados antigos são pistas. Confira TODAS as exigências atuais, inclusive as do objetivo fora da matriz. Nenhuma aprovação é herdada.",
     "O identificador da revisão é emitido pelo Autopilot. Não exija que um relatório dentro da árvore contenha a identidade da própria árvore. Saídas observadas nesta revisão estão em validacao.txt e casos.txt. Relatos do agente não substituem essas provas.",
     'Em todo parecer inclua também "checks":[{"id":"R1","status":"met","refs":[0]}] com uma entrada por requisito. refs são índices a partir de zero no array references. Use met quando comprovado, gap para defeito concreto, evidence para prova ausente. Cada met exige uma referência literal de código da fonte @fonte correspondente com pageId. Para aprovar, todos met e uma referência à saída da validação. Se houver apenas evidência faltante, especifique trecho ou comando necessário. Não peça outra documentação para substituir uma prova.',
-    ...(focusItems.length ? [
-      "Confira em especial " + focusItems.map(i=>i.id).join(", ") + ". Páginas @extra/ são trechos adicionais da mesma fonte e também valem como citação para o item associado. Use o caminho exato do cabeçalho. Nenhum trecho garante aprovação."
+    ...(focusIds.length ? [
+      "Confira em especial " + focusItems.map(i=>i.id).join(", ") + ". Páginas @extra/ e @bloco/ são trechos adicionais da mesma fonte e também valem como citação para o item associado. Cada bloco pode ser parcial. Um nome de função no índice nunca é prova. Se faltar prova, diga em gaps o ID do requisito e a asserção, saída ou função que falta. Identifique separadamente obrigações fora da matriz. Use o caminho exato do cabeçalho. Nenhum trecho garante aprovação."
     ] : []),
     ...matrix, "Comparação cumulativa a partir da ativação da matriz", ...cumulative,
   ].join("\n");
-  return {items, sources, instruction, book, bindings, evidence: digest(bindings)};
+  return {items, sources, instruction, book, bindings, evidence};
 }
 
 export function verifyMatrix(mission: Mission, vote: {
@@ -237,7 +207,7 @@ export function verifyMatrix(mission: Mission, vote: {
     if (vote.approved && row.status !== "met") throw new Error("Requisito ainda pendente.");
     if (row.status === "met" && !row.refs.some(n => {
       const ref = vote.references[n];
-      return ref.pageId && !/\[… L\d+ …\]|\[REDACTED\]/i.test(ref.quote) && item.paths.some(p=>ref.path==="@fonte/"+p || ref.path==="@extra/"+p)
+      return ref.pageId && !/\[… L\d+ …\]|\[REDACTED\]/i.test(ref.quote) && item.paths.some(p=>ref.path==="@fonte/"+p || ref.path==="@extra/"+p || ref.path==="@bloco/"+p)
         && ref.quote.trim().length >= 6 && mission.sources.some(s=>s.path===ref.path && s.body.includes(ref.quote));
     })) throw new Error("Falta uma citação de fonte do requisito.");
   }
@@ -245,12 +215,20 @@ export function verifyMatrix(mission: Mission, vote: {
     throw new Error("Falta a citação da validação do Autopilot.");
 }
 
-export function rememberVote(store: Store, task: Task, mission: Mission, checks: Finding[]) {
+export function rememberVote(store: Store, task: Task, mission: Mission, checks: Finding[],
+    delivered?: readonly {path:string;text:string}[]) {
   const rows = mission.items.map((item,i) => {
     const check = checks.find(c=>c.id===item.id)!;
     return {id:item.id,status:check.status,binding:mission.bindings[i],count:new Set(check.refs).size};
   });
-  const entry: Entry = { round:task.verifier!.rounds, cycle:task.cycles ?? 0,
+  // Only account for excerpts confirmed as delivered. Optional catalog
+  // metadata and unread page bodies never advance the selection.
+  const excerpts = mission.sources.flatMap(source=>{
+    if (!source.blocks || (!delivered && source.path.startsWith("@bloco/"))) return [];
+    if (delivered && !delivered.some(p=>p.path===source.path && p.text===source.text)) return [];
+    return source.blocks.map(b=>b.key);
+  });
+  const entry: Entry = { excerpts:[...new Set(excerpts)], round:task.verifier!.rounds, cycle:task.cycles ?? 0,
     signature:digest(rows.map(r=>[r.id,r.status])), evidence:mission.evidence, rows };
   const history = [...mission.book.history,entry].slice(-24);
   saveBook(store, task, {...mission.book,history});

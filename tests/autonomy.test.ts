@@ -2708,3 +2708,121 @@ test('provas 4971 | recorte de outro item ou texto inventado não vale como prov
   references[0].quote='assert inventado';
   assert.throws(()=>verifyMatrix(m,{approved:false,checks:[checks[0],{...checks[1],status:'evidence'}],references}),/citação/);
 });
+
+import { validateReferences } from '../server/verifier';
+function examples5051() {
+  return 'def prova():\n    pass\n'+'# contexto inicial\n'.repeat(850) + Array.from({length:36},(_,i)=>
+    '@pytest.mark.parametrize("v", [1, 2])\ndef test_paralelo_'+i+'(v):\n    # '+'Q'.repeat(480)+'\n    assert entrega_'+i+' == 1\n\n').join('');
+}
+test('5051 | alterna trechos após veto sem avançar por prévia ou página não entregue',async t=>{
+  const s=await evidenceFixture(t), root=join(s.root,'proj');
+  await writeFile(s.file,examples5051());
+  await s.scheduler.configureMission(s.id,oneRule+' | isolation.py#paralelo',s.task().generation!);
+  const inventory=runtimeRevision(root);
+  const task={...s.task(),verifier:{rounds:12,dispatch:'done' as const,startedAt:1,sessionId:'sid',promptId:'pid'}};
+  const read=()=>prepareMission(s.store,task,root,inventory,['R1'])!;
+  const get=(m:ReturnType<typeof read>)=>m.sources.find(p=>p.path==='@extra/isolation.py')!;
+  const first=read(), extra=get(first);
+  assert.ok(extra && extra.body.includes('assert entrega_'));
+  assert.equal(get(read()).body,extra.body);
+  const rows=[{id:'R1',status:'evidence' as const,refs:[]}];
+  rememberVote(s.store,task,first,rows,[]);
+  assert.equal(get(read()).body,extra.body);
+  rememberVote(s.store,task,read(),rows,[extra]);
+  const second=get(read());
+  assert.ok(second && second.body!==extra.body);
+  assert.ok(!second.blocks?.some(b=>extra.blocks?.some(a=>a.key===b.key)));
+  assert.equal(missionOverview(s.store,task).history.at(-1)?.excerpts,extra.blocks?.length);
+  const changed=await readFile(s.file,'utf8');
+  await writeFile(s.file,changed.replace('assert entrega_1 == 1','assert entrega_1 == 2'));
+  assert.throws(read);
+});
+
+test('5051 | índice não comprova conteúdo, pedido de página válida traz código citável e confere versão',async t=>{
+  const s=await evidenceFixture(t),root=join(s.root,'proj');
+  await writeFile(s.file,examples5051());
+  const inv=runtimeRevision(root);
+  const mission=prepareMission(s.store,s.task(),root,inv,['R1'])!;
+  const input={mission,objective:'Conferir entrega',instructions:'Teste de isolamento',result:'AUTOPILOT_DONE',
+    validationCommand:'teste',validationOutput:'validação passou',diffs:[],diffsTruncated:false,revision:inv.hash};
+  const delivery=verifierEvidence(input);
+  assert.equal(delivery.counts.pending,0);
+  const page=delivery.available.find(p=>p.path==='@bloco/isolation.py')!;
+  const block=mission.sources.find(s=>s.path===page.path && s.blocks?.[0].offset===page.start)!.blocks![0];
+  const prompt=buildVerifierPrompt(input,delivery);
+  const quote=block.body.match(/assert entrega_\d+ == 1/)![0];
+  assert.ok(prompt.includes(block.name) && !prompt.includes(quote));
+  assert.ok(!delivery.pages.some(p=>p.id===page.id));
+  const run=delivery.pages.find(p=>p.path==='validacao.txt')!;
+  const vote={approved:true,justification:'Conferido',gaps:[],checks:[{id:'R1',status:'met' as const,refs:[0]}],
+    references:[{path:page.path,pageId:page.id,quote},{path:run.path,pageId:run.id,quote:'validação passou'}]};
+  assert.throws(()=>validateReferences(vote,input,delivery));
+  const selected=verifierEvidence({...input,needsPages:[page.id]});
+  assert.ok(selected.pages.find(p=>p.id===page.id)?.text.includes(quote));
+  assert.ok(validateReferences(vote,input,selected).approved);
+  assert.throws(()=>verifierEvidence({...input,revision:'outra',needsPages:[page.id]}));
+  assert.throws(()=>verifierEvidence({...input,needsPages:['a'.repeat(64)]}));
+});
+
+test('5051 | tarefa pausada pede função só por ID e consegue aprovação sem chamar o executor',async t=>{
+  const s=await evidenceFixture(t);
+  await writeFile(s.file,examples5051());
+  await phase(s,s.id,'validate_only');
+  await waitFor('fim da validação',()=>s.task().status==='paused');
+  const before=s.task().lastValidation!.id;
+  s.adapter.verifierReply=()=>({latestResult:pendingOnly});
+  await phase(s,s.id,'verify_only');
+  await waitFor('veto',()=>s.task().status==='paused');
+  assert.match(s.task().verifier?.reason ?? '',/Verificar a entrega única/);
+  const calls=s.adapter.sent.length;
+  let chosen='';
+  s.adapter.verifierReply=()=>{
+    const text=s.adapter.sent.at(-1)!.text;
+    if(!chosen) {
+      chosen=text.match(/^([0-9a-f]{64}) @bloco\/isolation\.py:.*test_paralelo_/m)?.[1] ?? '';
+      return {latestResult:JSON.stringify({version:2,needsPages:[chosen]})};
+    }
+    const start=text.indexOf('--- '+chosen);
+    const quote=text.slice(start).match(/assert entrega_\d+ == 1/)?.[0];
+    const ref=text.match(/^--- \*?([a-f0-9]{64}) \d+-\d+ validacao\.txt/m)?.[1];
+    return {latestResult:JSON.stringify({approved:true,justification:'Conferido',gaps:[],checks:[{id:'R1',status:'met',refs:[0]}],
+      references:[{path:'@bloco/isolation.py',pageId:chosen,quote},{path:'validacao.txt',pageId:ref,quote:'321654'}]})};
+  };
+  await phase(s,s.id,'verify_only');
+  await waitFor('decisão por bloco',()=>['completed','paused'].includes(s.task().status));
+  assert.equal(s.task().status,'completed',s.task().reason);
+  assert.equal(s.adapter.sent.length,calls+2);
+  assert.equal(s.adapter.continued.length,0);
+  assert.equal(s.task().lastValidation!.id,before);
+});
+
+test('5051 | seis etapas retêm as três linhas de diagnóstico e cabem em uma página',async t=>{
+  const s=await setup(t);
+  const cmd='node -e "console.log(String(0).repeat(4500))"';
+  const probe='node -e "for(const x of [1,2,3])console.log(x,String(0).repeat(490))"';
+  const validationCommand=['@checks-v1',...Array(5).fill(cmd),probe].join('\n');
+  const result=await validateSeries(validationCommand,s.root,new AbortController().signal);
+  assert.equal(result.ok,true);
+  assert.equal(result.series?.steps.length,6);
+  const tail=result.output.split('[6/6]')[1];
+  for(const n of [1,2,3])assert.ok(tail.includes(n+' '+'0'.repeat(490)));
+  const delivery=verifierEvidence({objective:'Ensaio',instructions:'',result:'ok',validationCommand,validationOutput:result.output,
+    revision:'r',diffs:[],diffsTruncated:false});
+  assert.equal(delivery.pages.filter(p=>p.path==='validacao.txt').length,1);
+  assert.ok(result.output.length<16000);
+});
+
+test('5051 | índice inicial é opcional, limitado e não envia os corpos automaticamente',async t=>{
+  const s=await evidenceFixture(t),root=join(s.root,'proj');
+  await writeFile(s.file,examples5051());
+  const inv=runtimeRevision(root),mission=prepareMission(s.store,s.task(),root,inv,[])!;
+  assert.ok(!mission.sources.some(p=>p.path.startsWith('@extra/')));
+  const input={mission,objective:'Entrega',instructions:'',result:'ok',validationCommand:'teste',
+    validationOutput:'ok',revision:inv.hash,diffs:[],diffsTruncated:false};
+  const delivery=verifierEvidence(input);
+  const index=delivery.available.filter(p=>p.path.startsWith('@bloco/'));
+  assert.ok(index.length>0 && index.length<=48);
+  assert.equal(delivery.counts.pending,0);
+  assert.ok(!delivery.pages.some(p=>p.path.startsWith('@bloco/')));
+  assert.ok(!buildVerifierPrompt(input,delivery).includes('assert entrega_30 == 1'));
+});
